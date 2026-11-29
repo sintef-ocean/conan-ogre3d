@@ -1,0 +1,40 @@
+From 297fc067feab280f500deaacc99bb0444f334ac9 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 16:59:58 +0100
+Subject: [PATCH] Vulkan: place texture coordinates at TEXCOORD0 + their index
+
+_render gave the n-th texture coordinate element of a vertex declaration
+location TEXCOORD0 + n instead of TEXCOORD0 + its index. With indices that
+are not contiguous (e.g. a per-instance uv7 appended for hardware
+instancing to a mesh with only uv0), the attribute ended up at the wrong
+location: the shader did not get it (VUID-VkGraphicsPipelineCreateInfo-Input-07904)
+or read it as another texture coordinate. Use the index, as GL3+ does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index 8924ff101..f3df174d7 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -1069,13 +1069,13 @@ namespace Ogre
+             beginRenderPass();
+ 
+         mVertexInputs.clear();
+-        uint32 uvCount = 0;
+         for (auto elem : op.vertexData->vertexDeclaration->getElements())
+         {
+             VkVertexInputAttributeDescription inputDesc;
+             inputDesc.location = VERTEX_ATTRIBUTE_INDEX[elem.getSemantic() - 1];
++            // uvN is at TEXCOORD0 + N, also when not all lower indices are present (like GL3+)
+             if (elem.getSemantic() == VES_TEXTURE_COORDINATES)
+-                inputDesc.location += uvCount++;
++                inputDesc.location += elem.getIndex();
+ 
+             inputDesc.format = VulkanMappings::get( elem.getType() );
+             inputDesc.binding = elem.getSource();
+-- 
+2.47.3
+
