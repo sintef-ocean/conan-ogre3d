@@ -59,6 +59,7 @@ dependencies:
     zlib: "[>=1.2.11 <2]"
     libjpeg: 9f
     libpng: 1.6.58
+    moltenvk: 1.4.2
   14.6.2:
     assimp: 6.0.5
     bullet3: 3.25
@@ -84,6 +85,7 @@ dependencies:
     zlib: "[>=1.2.11 <2]"
     libjpeg: 9f
     libpng: 1.6.58
+    moltenvk: 1.4.2
   14.6.1:
     assimp: 6.0.5
     bullet3: 3.25
@@ -109,6 +111,7 @@ dependencies:
     zlib: "[>=1.2.11 <2]"
     libjpeg: 9f
     libpng: 1.6.58
+    moltenvk: 1.4.2
   14.5.2:
     assimp: 6.0.2
     bullet3: 3.25

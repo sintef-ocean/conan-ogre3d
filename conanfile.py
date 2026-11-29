@@ -45,6 +45,7 @@ class Ogre3dConan(ConanFile):
         "rendersystem_opengles": [True, False],
         "rendersystem_tiny": [True, False],
         "rendersystem_vulkan": [True, False],
+        "with_moltenvk": [True, False],
         "plugin_assimp": [True, False],
         "plugin_bsp": [True, False],
         "plugin_dotscene": [True, False],
@@ -100,6 +101,7 @@ class Ogre3dConan(ConanFile):
         "rendersystem_opengles": False,
         "rendersystem_tiny": False,
         "rendersystem_vulkan": False,
+        "with_moltenvk": True,
         "plugin_assimp": True,
         "plugin_bsp": True,
         "plugin_dotscene": True,
@@ -203,6 +205,7 @@ class Ogre3dConan(ConanFile):
             del self.options.rendersystem_direct3d11
         if self.settings.os != "Macos":
             del self.options.rendersystem_metal
+            del self.options.with_moltenvk
         if self.settings.os != "Linux" or Version(self.version) < "14.6.1":
             # Wayland is tested from 14.6.1
             del self.options.with_wayland
@@ -222,6 +225,11 @@ class Ogre3dConan(ConanFile):
 
         if self.options.rendersystem_vulkan:
             self.options["qt/*"].with_vulkan = True
+        else:
+            self.options.rm_safe("with_moltenvk")
+        if self.options.get_safe("with_moltenvk", False):
+            # only the driver library is needed, not its shader converter tool
+            self.options["moltenvk/*"].tools = False
 
         if self.options.get_safe("with_wayland", False):
             # One shared libwayland-client in the process: SDL, Ogre and Mesa's EGL
@@ -268,6 +276,12 @@ class Ogre3dConan(ConanFile):
             self.output.warning("OpenGL ES requirement not handled by conan")
         if self.options.rendersystem_vulkan:
             self.requires(f"vulkan-loader/{deps['vulkan-loader']}")
+        if self.options.get_safe("with_moltenvk", False):
+            # The Vulkan driver (ICD) on macOS. Nothing links it: the Khronos loader finds it
+            # through its ICD manifest (moltenvk sets VK_DRIVER_FILES in the run environment).
+            # with_moltenvk=False relies on a driver installed on the system instead, e.g.
+            # KosmicKrisp (Vulkan SDK or Homebrew Mesa) or the MoltenVK of the Vulkan SDK.
+            self.requires(f"moltenvk/{deps['moltenvk']}", run=True, headers=False, libs=False)
 
         if self.options.plugin_assimp:
             self.requires(f"assimp/{deps['assimp']}")  # private=False
@@ -331,6 +345,12 @@ class Ogre3dConan(ConanFile):
 
         if self.settings.os == "Macos" and Version(self.version) < "14.6.1":
             raise ConanInvalidConfiguration("Macos is supported from 14.6.1")
+
+        if self.options.get_safe("with_moltenvk", False) and \
+           "moltenvk" not in self.conan_data["dependencies"][self.version]:
+            raise ConanInvalidConfiguration(
+                f"No moltenvk version is set for {self.version} in conandata.yml; "
+                "use 'with_moltenvk=False' with a Vulkan driver installed on the system")
 
         if self.options.install_samples and \
            self.options.rendersystem_vulkan and \
@@ -605,6 +625,9 @@ class Ogre3dConan(ConanFile):
                 rend.system_libs.append("omp")
         if self.options.rendersystem_vulkan:
             rend.requires.append("vulkan-loader::vulkan-loader")
+        if self.options.get_safe("with_moltenvk", False):
+            # run requirement only (headers=False, libs=False): nothing is linked
+            rend.requires.append("moltenvk::moltenvk")
 
         rend.requires.append("components")
 
