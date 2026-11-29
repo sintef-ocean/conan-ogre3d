@@ -1,0 +1,36 @@
+From 53ef448d456e21f1b00d3d3aa2a720c2c1d22fcc Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 16:14:40 +0100
+Subject: [PATCH 21/21] Vulkan: create the depth view of a cube face or array
+ layer target at layer 0
+
+The render targets of the faces of a cube map (or the layers of an array)
+created the view of their depth buffer at the face's slice, but that depth
+buffer has a single layer (VUID-VkImageViewCreateInfo-image-06724,
+VUID-VkImageViewCreateInfo-subresourceRange-06725). Use the slice for the
+depth view only when the depth texture is the render target itself.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+index 6b11fb893..fa5a46d39 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+@@ -260,7 +260,10 @@ namespace Ogre
+         VulkanTextureGpu *texture = mDepth;
+         VkImage texName =
+             texture->getMsaaTextureName() ? texture->getMsaaTextureName() : texture->getFinalTextureName();
+-        return texture->_createView(0, 1, mSlice, 1, texName);
++        // mSlice is the layer (or cube face) of the render target. The depth buffer of a colour
++        // target has a single layer; only a depth target is rendered at that slice.
++        const uint16 slice = mNumColourEntries == 0 ? mSlice : 0;
++        return texture->_createView(0, 1, slice, 1, texName);
+     }
+     //-----------------------------------------------------------------------------------
+     void VulkanRenderPassDescriptor::setupFbo( VulkanFrameBufferDescValue &fboDesc )
+-- 
+2.47.3
+

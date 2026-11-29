@@ -249,6 +249,9 @@ patches:
     - patch_file: patches/14.6.4-0016-GLSLang-do-not-pad-single-vec2-and-vec3-uniforms-in-.patch
     - patch_file: patches/14.6.4-0017-Vulkan-start-depth-render-targets-in-SHADER_READ_ONL.patch
     - patch_file: patches/14.6.4-0018-Vulkan-do-not-treat-the-depth-of-3D-textures-as-arra.patch
+    - patch_file: patches/14.6.4-0019-Main-GpuProgramParameters-write-array-elements-at-th.patch
+    - patch_file: patches/14.6.4-0020-GLSLang-reflect-the-std140-stride-of-uniform-block-a.patch
+    - patch_file: patches/14.6.4-0021-Vulkan-create-the-depth-view-of-a-cube-face-or-array.patch
   14.6.2:
     - patch_file: patches/14.6.2-0001-Set-rpath-with-origin-variants.patch
     - patch_file: patches/14.6.2-0002-Remove-absolute-paths-from-ogre-config.patch
