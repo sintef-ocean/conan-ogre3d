@@ -245,6 +245,7 @@ patches:
     - patch_file: patches/14.6.4-0012-Vulkan-delay-destroying-samplers-and-images-and-forg.patch
     - patch_file: patches/14.6.4-0013-Vulkan-fix-transfer-synchronisation-and-buffer-usage.patch
     - patch_file: patches/14.6.4-0014-Vulkan-count-auto-params-buffer-usage-per-frame-not-.patch
+    - patch_file: patches/14.6.4-0015-Vulkan-support-multisampled-render-textures.patch
   14.6.2:
     - patch_file: patches/14.6.2-0001-Set-rpath-with-origin-variants.patch
     - patch_file: patches/14.6.2-0002-Remove-absolute-paths-from-ogre-config.patch
