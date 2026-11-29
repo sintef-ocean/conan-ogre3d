@@ -1,0 +1,43 @@
+From 53caf4e4776767b6d1a4c17746774cbeaf452a4e Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 15:27:13 +0100
+Subject: [PATCH 16/17] GLSLang: do not pad single vec2 and vec3 uniforms in
+ OgreUniforms
+
+Every vector uniform of the OgreUniforms block got a padded element size
+of 4. std140 pads only array elements and matrix columns; a scalar after
+a single vec3 is placed in its 4th component (offset + 12), and scalars
+after a vec2 follow at offset + 8. Writing a vector with its padded size,
+e.g. the auto constant camera_position (x, y, z, 1) or viewport_size,
+overwrote those scalars: an int loop count after a vec3 eyePosition
+became the bits of 1.0f, so a vertex shader looped ~1e9 times.
+
+Keep the natural size of single vec2 and vec3 uniforms; arrays and
+matrices stay padded.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ PlugIns/GLSLang/src/OgreGLSLang.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/PlugIns/GLSLang/src/OgreGLSLang.cpp b/PlugIns/GLSLang/src/OgreGLSLang.cpp
+index 4097df397..1f74ba3cd 100644
+--- a/PlugIns/GLSLang/src/OgreGLSLang.cpp
++++ b/PlugIns/GLSLang/src/OgreGLSLang.cpp
+@@ -502,7 +502,12 @@ void GLSLangProgram::prepareImpl()
+         def.arraySize = program.getUniformArraySize(i);
+         def.physicalIndex = isUBO ? uoffset : mConstantDefs->bufferSize * 4;
+         def.constType = constType;
+-        bool doPadding = isUBO && GpuConstantDefinition::getElementSize(def.constType, false) > 1;
++        // std140 pads array elements and matrix columns to a vec4. A single vec2 or vec3 is not
++        // padded: the next scalar follows it directly (at +8 or +12 bytes), so writing a padded
++        // vector (e.g. camera_position, x y z 1) would overwrite that scalar.
++        auto elementSize = GpuConstantDefinition::getElementSize(def.constType, false);
++        bool isArray = program.getUniform(i).arrayStride > 0;
++        bool doPadding = isUBO && elementSize > 1 && (isArray || elementSize > 3);
+         def.elementSize = GpuConstantDefinition::getElementSize(def.constType, doPadding);
+ 
+         mConstantDefs->bufferSize += def.arraySize * def.elementSize;
+-- 
+2.47.3
+

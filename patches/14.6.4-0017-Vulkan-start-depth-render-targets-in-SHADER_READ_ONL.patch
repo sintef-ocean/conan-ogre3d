@@ -1,0 +1,41 @@
+From d7b83193f11b2868d23b80d4669925d0f90fcaf7 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 15:29:17 +0100
+Subject: [PATCH 17/17] Vulkan: start depth render targets in
+ SHADER_READ_ONLY_OPTIMAL
+
+All depth textures were transitioned to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+at creation. A depth render target (e.g. a shadow texture or texture
+array) that was sampled before anything rendered to it, or a layer of an
+array that is never rendered to, was then sampled in that layout
+(VUID-VkDescriptorImageInfo-imageLayout-00344, VUID-vkCmdDraw-None-08114).
+Start depth render targets in SHADER_READ_ONLY_OPTIMAL like other textures,
+which is also the layout their render passes leave them in. The depth
+buffers of windows and render textures, which are never sampled, stay
+attachments.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index 68a3228f0..094ad65e4 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -262,7 +262,11 @@ namespace Ogre
+         imageBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+         imageBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+ 
+-        if( PixelUtil::isDepth( mFormat ) )
++        // Depth render targets (e.g. shadow textures) are sampled and start like other textures,
++        // which is also the layout their render passes leave them in; they may be sampled
++        // before they are rendered to (or a layer of an array that is never rendered to).
++        // The depth buffers of windows and render textures stay attachments.
++        if( PixelUtil::isDepth( mFormat ) && !( mUsage & TU_RENDERTARGET ) )
+             imageBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+ 
+         vkCmdPipelineBarrier( device->mGraphicsQueue.mCurrentCmdBuffer,
+-- 
+2.47.3
+
