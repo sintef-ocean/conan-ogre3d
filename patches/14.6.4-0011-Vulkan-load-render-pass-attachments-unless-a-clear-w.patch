@@ -1,0 +1,630 @@
+From b90b9b9d33cd2b0cb175fe13c54eeaecd1a25f2b Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:17:46 +0100
+Subject: [PATCH 11/14] Vulkan: load render pass attachments unless a clear was
+ requested
+
+Every render pass cleared its colour and depth attachments (loadOp CLEAR,
+'TODO colour.loadAction'), and clearFrameBuffer only recorded the clear
+values. So a texture drawn by several compositor target passes kept only
+the last one, the depth of an earlier pass was lost, and a clear that no
+draw followed (e.g. a viewport with nothing in it) did nothing.
+
+- clearFrameBuffer honours its buffers mask. Before the render pass begins
+  and for the whole target, it becomes the load operation of the next
+  render pass; otherwise (after draws, or for a part of the target) it is
+  done with vkCmdClearAttachments.
+- Without a clear, attachments are loaded. The render pass variants that
+  differ in load operations and initial layouts are created on demand;
+  they are compatible with the one pipelines and framebuffers use.
+  A window image on its first use in a frame is discarded instead.
+- Depth (and stencil) are stored, since a later pass may load them.
+- A pending clear is executed when the target changes or the frame ends.
+- The layouts render passes leave textures in are tracked, and a loaded
+  attachment in another layout is transitioned first.
+- Clear depth values are clamped to [0, 1] (VUID-VkClearDepthStencilValue-depth-00022,
+  which -0.0 triggered).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/OgreVulkanRenderPassDescriptor.h  |  39 +++
+ .../Vulkan/include/OgreVulkanRenderSystem.h   |   6 +
+ .../src/OgreVulkanRenderPassDescriptor.cpp    | 243 +++++++++++++++---
+ .../Vulkan/src/OgreVulkanRenderSystem.cpp     |  85 +++++-
+ 4 files changed, 329 insertions(+), 44 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanRenderPassDescriptor.h b/RenderSystems/Vulkan/include/OgreVulkanRenderPassDescriptor.h
+index bccf8fb77..3ee291f82 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanRenderPassDescriptor.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanRenderPassDescriptor.h
+@@ -68,6 +68,22 @@ namespace Ogre
+         /// Thus we generate VkRenderPass and FBOs together
+         VkRenderPass mRenderPass;
+ 
++        /// The attachments and subpass, to create the render pass variants that differ only
++        /// in their load operations and initial layouts (all compatible with mRenderPass)
++        VkAttachmentDescription mAttachmentDescs[OGRE_MAX_MULTIPLE_RENDER_TARGETS * 2u + 2u];
++        VkAttachmentReference mColourAttachRefs[OGRE_MAX_MULTIPLE_RENDER_TARGETS];
++        VkAttachmentReference mResolveAttachRefs[OGRE_MAX_MULTIPLE_RENDER_TARGETS];
++        VkAttachmentReference mDepthAttachRef;
++        uint32 mNumColourAttachments;
++        bool mUsesResolveAttachments;
++        bool mHasDepthAttachment;
++        uint32 mColourAttachmentIdx; ///< the attachment rendered to (MSAA surface or texture)
++        uint32 mDepthAttachmentIdx;
++        VkSubpassDependency mDependencies[2];
++
++        /// indexed by VulkanRenderPassDescriptor::LoadActionBits
++        VkRenderPass mRenderPassVariants[16];
++
+         VulkanFrameBufferDescValue();
+     };
+ 
+@@ -99,6 +115,12 @@ namespace Ogre
+         VulkanQueue *mQueue;
+         VulkanRenderSystem *mRenderSystem;
+ 
++        /// LoadActionBits for the next render pass
++        uint32 mPendingClear;
++
++        VkRenderPass getRenderPassVariant( uint32 loadActions );
++        void transitionForLoad( uint32 loadActions );
++
+         void calculateSharedKey( void );
+ 
+         static VkClearColorValue getClearColour( const ColourValue &clearColour,
+@@ -129,8 +151,25 @@ namespace Ogre
+         /// individually.
+         virtual void setClearColour( const ColourValue &clearColour );
+ 
++        /// The render pass all pipelines are created with (all variants are compatible)
+         VkRenderPass getRenderPass() const;
+ 
++        enum LoadActionBits
++        {
++            LOAD_CLEAR_COLOUR = 1u << 0u,
++            LOAD_CLEAR_DEPTH = 1u << 1u,
++            LOAD_CLEAR_STENCIL = 1u << 2u,
++            /// contents are undefined (window image on its first use in a frame)
++            LOAD_DISCARD_COLOUR = 1u << 3u,
++            LOAD_CLEAR_ALL = LOAD_CLEAR_COLOUR | LOAD_CLEAR_DEPTH | LOAD_CLEAR_STENCIL
++        };
++
++        /// Clear these buffers (FrameBufferType mask) when the next render pass begins
++        void addPendingClear( uint32 buffers );
++        bool hasPendingClear() const { return mPendingClear != 0; }
++        /// Clear these buffers (FrameBufferType mask) in rect, inside the open render pass
++        void clearAttachments( uint32 buffers, const VkRect2D& rect );
++
+         void performLoadActions();
+         void performStoreActions();
+     };
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+index 9c66ba4e6..1bdfe3283 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+@@ -76,6 +76,8 @@ namespace Ogre
+         VulkanDevice *mDevice;
+ 
+         VulkanRenderPassDescriptor    *mCurrentRenderPassDescriptor;
++        /// the descriptor whose render pass is open (begun), if any
++        VulkanRenderPassDescriptor    *mActiveRenderPassDescriptor;
+ 
+         VulkanFrameBufferDescMap    mFrameBufferDescMap;
+ 
+@@ -216,6 +218,10 @@ namespace Ogre
+ 
+         void executeRenderPassDescriptorDelayedActions( bool officialCall = true );
+         void endRenderPassDescriptor();
++        /// begins the render pass of mCurrentRenderPassDescriptor
++        void beginRenderPass();
++        /// runs a clear that no draw has triggered yet
++        void flushPendingClear();
+ 
+         DepthBuffer *_createDepthBufferFor( RenderTarget* renderTarget) override;
+ 
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+index 4ea2a8650..d982471d8 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+@@ -45,7 +45,8 @@ namespace Ogre
+         mTargetWidth( 0u ),
+         mTargetHeight( 0u ),
+         mQueue( graphicsQueue ),
+-        mRenderSystem( renderSystem )
++        mRenderSystem( renderSystem ),
++        mPendingClear( 0 )
+     {
+     }
+     //-----------------------------------------------------------------------------------
+@@ -227,12 +228,14 @@ namespace Ogre
+     {
+         attachment.format = VulkanMappings::get( mDepth->getFormat() );
+         attachment.samples = VkSampleCountFlagBits(std::max(mDepth->getFSAA(), 1u));
++        // the load operations are set per render pass variant, see getRenderPassVariant
+         attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+-        attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+-        if( 0 )
++        // a later render pass may load the depth again (e.g. several compositor target passes)
++        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++        if( VulkanMappings::getImageAspect( mDepth->getFormat() ) & VK_IMAGE_ASPECT_STENCIL_BIT )
+         {
+             attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+-            attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++            attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+         }
+         else
+         {
+@@ -244,7 +247,6 @@ namespace Ogre
+         if(mNumColourEntries == 0)
+         {
+             // assume depth will be read
+-            attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+             attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         }
+         else
+@@ -277,7 +279,7 @@ namespace Ogre
+ 
+         VkAttachmentReference colourAttachRefs[OGRE_MAX_MULTIPLE_RENDER_TARGETS];
+         VkAttachmentReference resolveAttachRefs[OGRE_MAX_MULTIPLE_RENDER_TARGETS];
+-        VkAttachmentReference depthAttachRef;
++        VkAttachmentReference depthAttachRef = {};
+ 
+         for( size_t i = 0; i < mNumColourEntries; ++i )
+         {
+@@ -299,6 +301,8 @@ namespace Ogre
+                     windowAttachmentIdx++;
+             }
+ 
++            if( numColourAttachments == 0 )
++                fboDesc.mColourAttachmentIdx = attachmentIdx;
+             setupColourAttachment( i, fboDesc, attachments, attachmentIdx, colourAttachRefs,
+                                    resolveAttachRefs, numColourAttachments, false );
+             if( resolveAttachRefs[numColourAttachments].attachment != VK_ATTACHMENT_UNUSED )
+@@ -308,6 +312,7 @@ namespace Ogre
+ 
+         if( mDepth )
+         {
++            fboDesc.mDepthAttachmentIdx = attachmentIdx;
+             fboDesc.mImageViews[attachmentIdx] = setupDepthAttachment( attachments[attachmentIdx] );
+             depthAttachRef.attachment = attachmentIdx;
+             if(0)// mDepth.readOnly )
+@@ -320,13 +325,6 @@ namespace Ogre
+                 layers = mDepth->getNumLayers();
+         }
+ 
+-        VkSubpassDescription subpass = {VK_PIPELINE_BIND_POINT_GRAPHICS};
+-        subpass.inputAttachmentCount = 0u;
+-        subpass.colorAttachmentCount = numColourAttachments;
+-        subpass.pColorAttachments = colourAttachRefs;
+-        subpass.pResolveAttachments = usesResolveAttachments ? resolveAttachRefs : 0;
+-        subpass.pDepthStencilAttachment = mDepth ? &depthAttachRef : 0;
+-
+         fboDesc.mNumImageViews = attachmentIdx;
+ 
+         // Subpass dependencies: they order the layout transitions and load operations after the
+@@ -349,7 +347,7 @@ namespace Ogre
+                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+         }
+ 
+-        std::array<VkSubpassDependency, 2> dependencies;
++        VkSubpassDependency* dependencies = fboDesc.mDependencies;
+         // Earlier attachment writes, and earlier shader reads of these textures (write after read).
+         // For a window, COLOR_ATTACHMENT_OUTPUT in the source stages chains this dependency to the
+         // wait on the image acquire semaphore (which waits at that stage), so the transition from
+@@ -372,16 +370,16 @@ namespace Ogre
+         dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+         dependencies[1].dependencyFlags = 0;
+ 
+-        VkRenderPassCreateInfo renderPassCreateInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+-        renderPassCreateInfo.attachmentCount = attachmentIdx;
+-        renderPassCreateInfo.pAttachments = attachments;
+-        renderPassCreateInfo.subpassCount = 1u;
+-        renderPassCreateInfo.pSubpasses = &subpass;
++        memcpy( fboDesc.mAttachmentDescs, attachments, sizeof( attachments ) );
++        memcpy( fboDesc.mColourAttachRefs, colourAttachRefs, sizeof( colourAttachRefs ) );
++        memcpy( fboDesc.mResolveAttachRefs, resolveAttachRefs, sizeof( resolveAttachRefs ) );
++        fboDesc.mDepthAttachRef = depthAttachRef;
++        fboDesc.mNumColourAttachments = numColourAttachments;
++        fboDesc.mUsesResolveAttachments = usesResolveAttachments;
++        fboDesc.mHasDepthAttachment = mDepth != 0;
+ 
+-        renderPassCreateInfo.dependencyCount = dependencies.size();
+-        renderPassCreateInfo.pDependencies = dependencies.data();
+-
+-        OGRE_VK_CHECK(vkCreateRenderPass( mQueue->mDevice, &renderPassCreateInfo, 0, &fboDesc.mRenderPass ));
++        // the canonical render pass: pipelines and framebuffers are created with it
++        fboDesc.mRenderPass = getRenderPassVariant( LOAD_CLEAR_ALL );
+ 
+         VkFramebufferCreateInfo fbCreateInfo = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+         fbCreateInfo.renderPass = fboDesc.mRenderPass;
+@@ -441,7 +439,12 @@ namespace Ogre
+         }
+         fboDesc.mNumImageViews = 0u;
+ 
+-        vkDestroyRenderPass( queue->mDevice, fboDesc.mRenderPass, 0 );
++        for( auto& rp : fboDesc.mRenderPassVariants )
++        {
++            if( rp )
++                vkDestroyRenderPass( queue->mDevice, rp, 0 );
++            rp = 0;
++        }
+         fboDesc.mRenderPass = 0;
+     }
+     //-----------------------------------------------------------------------------------
+@@ -490,12 +493,10 @@ namespace Ogre
+         if( mDepth && mSharedFboItor != mRenderSystem->_getFrameBufferDescMap().end() )
+         {
+             size_t attachmentIdx = mSharedFboItor->second.mNumImageViews - 1u;
+-            if( !mRenderSystem->isReverseDepthBufferEnabled() )
+-                mClearValues[attachmentIdx].depthStencil.depth = clearDepth;
+-            else
+-            {
+-                mClearValues[attachmentIdx].depthStencil.depth = 1.0f - clearDepth;
+-            }
++            if( mRenderSystem->isReverseDepthBufferEnabled() )
++                clearDepth = 1.0f - clearDepth;
++            // VUID-VkClearDepthStencilValue-depth-00022: within [0, 1]; this also turns -0.0 into 0.0
++            mClearValues[attachmentIdx].depthStencil.depth = std::min( std::max( 0.0f, clearDepth ), 1.0f );
+         }
+     }
+     //-----------------------------------------------------------------------------------
+@@ -526,6 +527,153 @@ namespace Ogre
+         return mSharedFboItor->second.mRenderPass;
+     }
+     //-----------------------------------------------------------------------------------
++    VkRenderPass VulkanRenderPassDescriptor::getRenderPassVariant( uint32 loadActions )
++    {
++        VulkanFrameBufferDescValue &fboDesc = mSharedFboItor->second;
++        VkRenderPass &renderPass = fboDesc.mRenderPassVariants[loadActions];
++        if( renderPass )
++            return renderPass;
++
++        VkAttachmentDescription attachments[OGRE_MAX_MULTIPLE_RENDER_TARGETS * 2u + 2u];
++        memcpy( attachments, fboDesc.mAttachmentDescs, sizeof( attachments ) );
++
++        // A loaded attachment must be in the layout the previous render pass left it in, which
++        // is the final layout (transitionForLoad ensures this). A cleared or discarded one can
++        // start from UNDEFINED.
++        if( fboDesc.mColourAttachmentIdx < fboDesc.mNumImageViews )
++        {
++            VkAttachmentDescription &colour = attachments[fboDesc.mColourAttachmentIdx];
++            if( loadActions & LOAD_CLEAR_COLOUR )
++            {
++                colour.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++                colour.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++            }
++            else if( loadActions & LOAD_DISCARD_COLOUR )
++            {
++                colour.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++                colour.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++            }
++            else
++            {
++                colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++                colour.initialLayout = colour.finalLayout;
++            }
++        }
++
++        if( fboDesc.mHasDepthAttachment )
++        {
++            VkAttachmentDescription &depth = attachments[fboDesc.mDepthAttachmentIdx];
++            const bool hasStencil = depth.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE;
++            const bool loadDepth = !( loadActions & LOAD_CLEAR_DEPTH );
++            const bool loadStencil = hasStencil && !( loadActions & LOAD_CLEAR_STENCIL );
++            depth.loadOp = loadDepth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
++            if( hasStencil )
++                depth.stencilLoadOp = loadStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
++            depth.initialLayout = ( loadDepth || loadStencil ) ? depth.finalLayout : VK_IMAGE_LAYOUT_UNDEFINED;
++        }
++
++        VkSubpassDescription subpass = {VK_PIPELINE_BIND_POINT_GRAPHICS};
++        subpass.colorAttachmentCount = fboDesc.mNumColourAttachments;
++        subpass.pColorAttachments = fboDesc.mColourAttachRefs;
++        subpass.pResolveAttachments = fboDesc.mUsesResolveAttachments ? fboDesc.mResolveAttachRefs : 0;
++        subpass.pDepthStencilAttachment = fboDesc.mHasDepthAttachment ? &fboDesc.mDepthAttachRef : 0;
++
++        VkRenderPassCreateInfo renderPassCreateInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
++        renderPassCreateInfo.attachmentCount = fboDesc.mNumImageViews;
++        renderPassCreateInfo.pAttachments = attachments;
++        renderPassCreateInfo.subpassCount = 1u;
++        renderPassCreateInfo.pSubpasses = &subpass;
++        renderPassCreateInfo.dependencyCount = 2u;
++        renderPassCreateInfo.pDependencies = fboDesc.mDependencies;
++
++        OGRE_VK_CHECK( vkCreateRenderPass( mQueue->mDevice, &renderPassCreateInfo, 0, &renderPass ) );
++        return renderPass;
++    }
++    //-----------------------------------------------------------------------------------
++    void VulkanRenderPassDescriptor::transitionForLoad( uint32 loadActions )
++    {
++        // A loaded attachment must be in its final layout (see getRenderPassVariant). This is
++        // what the previous render pass left it in, except on its first use (textures start in
++        // SHADER_READ_ONLY_OPTIMAL or DEPTH_STENCIL_ATTACHMENT_OPTIMAL).
++        const VulkanFrameBufferDescValue &fboDesc = mSharedFboItor->second;
++        VulkanTextureGpu *textures[2] = {0, 0};
++        VkImageLayout layouts[2];
++        if( !( loadActions & ( LOAD_CLEAR_COLOUR | LOAD_DISCARD_COLOUR ) ) &&
++            fboDesc.mColourAttachmentIdx < fboDesc.mNumImageViews && !mColour[0]->isRenderWindowSpecific() &&
++            !mColour[0]->getMsaaTextureName() )
++        {
++            textures[0] = mColour[0];
++            layouts[0] = fboDesc.mAttachmentDescs[fboDesc.mColourAttachmentIdx].finalLayout;
++        }
++        if( fboDesc.mHasDepthAttachment && !mDepth->getMsaaTextureName() &&
++            ( loadActions & LOAD_CLEAR_ALL ) != LOAD_CLEAR_ALL )
++        {
++            textures[1] = mDepth;
++            layouts[1] = fboDesc.mAttachmentDescs[fboDesc.mDepthAttachmentIdx].finalLayout;
++        }
++
++        for( int i = 0; i < 2; ++i )
++        {
++            if( !textures[i] || textures[i]->mCurrLayout == layouts[i] )
++                continue;
++            VkImageMemoryBarrier barrier = textures[i]->getImageMemoryBarrier();
++            barrier.oldLayout = textures[i]->mCurrLayout;
++            barrier.newLayout = layouts[i];
++            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++            barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++            vkCmdPipelineBarrier( mQueue->mCurrentCmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1u, &barrier );
++            textures[i]->mCurrLayout = layouts[i];
++            textures[i]->mNextLayout = layouts[i];
++        }
++    }
++    //-----------------------------------------------------------------------------------
++    void VulkanRenderPassDescriptor::addPendingClear( uint32 buffers )
++    {
++        if( buffers & FBT_COLOUR )
++            mPendingClear |= LOAD_CLEAR_COLOUR;
++        if( buffers & FBT_DEPTH )
++            mPendingClear |= LOAD_CLEAR_DEPTH;
++        if( buffers & FBT_STENCIL )
++            mPendingClear |= LOAD_CLEAR_STENCIL;
++    }
++    //-----------------------------------------------------------------------------------
++    void VulkanRenderPassDescriptor::clearAttachments( uint32 buffers, const VkRect2D &rect )
++    {
++        const VulkanFrameBufferDescValue &fboDesc = mSharedFboItor->second;
++        VkClearAttachment clears[2];
++        uint32 numClears = 0;
++        if( ( buffers & FBT_COLOUR ) && fboDesc.mNumColourAttachments )
++        {
++            clears[numClears].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++            clears[numClears].colorAttachment = 0;
++            clears[numClears].clearValue = mClearValues[0];
++            ++numClears;
++        }
++        if( fboDesc.mHasDepthAttachment )
++        {
++            const VkImageAspectFlags formatAspects = VulkanMappings::getImageAspect( mDepth->getFormat() );
++            VkImageAspectFlags aspects = 0;
++            if( buffers & FBT_DEPTH )
++                aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
++            if( buffers & FBT_STENCIL )
++                aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
++            aspects &= formatAspects;
++            if( aspects )
++            {
++                clears[numClears].aspectMask = aspects;
++                clears[numClears].colorAttachment = 0;
++                clears[numClears].clearValue = mClearValues[fboDesc.mNumImageViews - 1u];
++                ++numClears;
++            }
++        }
++        if( !numClears )
++            return;
++
++        VkClearRect clearRect = {rect, 0u, 1u};
++        vkCmdClearAttachments( mQueue->mCurrentCmdBuffer, numClears, clears, 1u, &clearRect );
++    }
++    //-----------------------------------------------------------------------------------
+     void VulkanRenderPassDescriptor::performLoadActions()
+     {
+         VkCommandBuffer cmdBuffer = mQueue->mCurrentCmdBuffer;
+@@ -543,11 +691,18 @@ namespace Ogre
+             {
+                 // We cannot start executing color attachment commands until the semaphore says so
+                 mQueue->addWindowToWaitFor( semaphore );
++                // first use of the image in this frame: its contents are undefined
++                if( !( mPendingClear & LOAD_CLEAR_COLOUR ) )
++                    mPendingClear |= LOAD_DISCARD_COLOUR;
+             }
+         }
+ 
++        const uint32 loadActions = mPendingClear;
++        mPendingClear = 0;
++        transitionForLoad( loadActions );
++
+         VkRenderPassBeginInfo passBeginInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+-        passBeginInfo.renderPass = fboDesc.mRenderPass;
++        passBeginInfo.renderPass = getRenderPassVariant( loadActions );
+         passBeginInfo.framebuffer = fboDesc.mFramebuffers[fboIdx];
+         passBeginInfo.renderArea.offset.x = 0;
+         passBeginInfo.renderArea.offset.y = 0;
+@@ -566,6 +721,21 @@ namespace Ogre
+ 
+         vkCmdEndRenderPass( mQueue->mCurrentCmdBuffer );
+ 
++        const VulkanFrameBufferDescValue &fboDesc = mSharedFboItor->second;
++        if( fboDesc.mColourAttachmentIdx < fboDesc.mNumImageViews && !mColour[0]->isRenderWindowSpecific() &&
++            !mColour[0]->getMsaaTextureName() )
++        {
++            const auto layout = fboDesc.mAttachmentDescs[fboDesc.mColourAttachmentIdx].finalLayout;
++            mColour[0]->mCurrLayout = layout;
++            mColour[0]->mNextLayout = layout;
++        }
++        if( fboDesc.mHasDepthAttachment && !mDepth->getMsaaTextureName() )
++        {
++            const auto layout = fboDesc.mAttachmentDescs[fboDesc.mDepthAttachmentIdx].finalLayout;
++            mDepth->mCurrLayout = layout;
++            mDepth->mNextLayout = layout;
++        }
++
+         // End (if exists) the render command encoder tied to this RenderPassDesc.
+         // Another encoder will have to be created, and don't let ours linger
+         // since mCurrentRenderPassDescriptor probably doesn't even point to 'this'
+@@ -577,8 +747,17 @@ namespace Ogre
+     VulkanFrameBufferDescValue::VulkanFrameBufferDescValue() :
+         refCount( 0u ),
+         mNumImageViews( 0u ),
+-        mRenderPass( 0 )
++        mRenderPass( 0 ),
++        mDepthAttachRef(),
++        mNumColourAttachments( 0u ),
++        mUsesResolveAttachments( false ),
++        mHasDepthAttachment( false ),
++        mColourAttachmentIdx( std::numeric_limits<uint32>::max() ),
++        mDepthAttachmentIdx( std::numeric_limits<uint32>::max() )
+     {
+         memset( mImageViews, 0, sizeof( mImageViews ) );
++        memset( mAttachmentDescs, 0, sizeof( mAttachmentDescs ) );
++        memset( mDependencies, 0, sizeof( mDependencies ) );
++        memset( mRenderPassVariants, 0, sizeof( mRenderPassVariants ) );
+     }
+ }  // namespace Ogre
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index 3551dcf8b..7fd9605ac 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -111,6 +111,7 @@ namespace Ogre
+         mActiveDevice( 0 ),
+         mDevice( 0 ),
+         mCurrentRenderPassDescriptor( 0 ),
++        mActiveRenderPassDescriptor( 0 ),
+         mHasValidationLayers( false ),
+         CreateDebugReportCallback( 0 ),
+         DestroyDebugReportCallback( 0 ),
+@@ -887,6 +888,7 @@ namespace Ogre
+     void VulkanRenderSystem::_endFrame( void )
+     {
+         endRenderPassDescriptor();
++        flushPendingClear();
+         //mActiveDevice->commitAndNextCommandBuffer( SubmissionType::EndFrameAndSwap );
+     }
+     //-------------------------------------------------------------------------
+@@ -992,14 +994,7 @@ namespace Ogre
+         RenderSystem::_render( op );
+ 
+         if(mActiveDevice->mGraphicsQueue.getEncoderState() != VulkanQueue::EncoderGraphicsOpen)
+-        {
+-            // ensure scissor is set
+-            vkCmdSetScissor(mActiveDevice->mGraphicsQueue.mCurrentCmdBuffer, 0u, 1, &mScissorRect);
+-            mAutoParamsBufferUsage[mActiveDevice->mGraphicsQueue.mCurrentFrameIdx] = 0;
+-            executeRenderPassDescriptorDelayedActions();
+-            // new render pass, possibly in a new command buffer
+-            resetBoundState();
+-        }
++            beginRenderPass();
+ 
+         mVertexInputs.clear();
+         uint32 uvCount = 0;
+@@ -1240,14 +1235,37 @@ namespace Ogre
+     {
+         mActiveDevice->mGraphicsQueue.endAllEncoders( false );
+         mCurrentRenderPassDescriptor->performLoadActions();
++        mActiveRenderPassDescriptor = mCurrentRenderPassDescriptor;
+         mActiveDevice->mGraphicsQueue.getGraphicsEncoder();
+     }
+     //-------------------------------------------------------------------------
++    void VulkanRenderSystem::beginRenderPass()
++    {
++        // ensure scissor is set
++        vkCmdSetScissor(mActiveDevice->mGraphicsQueue.mCurrentCmdBuffer, 0u, 1, &mScissorRect);
++        mAutoParamsBufferUsage[mActiveDevice->mGraphicsQueue.mCurrentFrameIdx] = 0;
++        executeRenderPassDescriptorDelayedActions();
++        // new render pass, possibly in a new command buffer
++        resetBoundState();
++    }
++    //-------------------------------------------------------------------------
+     void VulkanRenderSystem::endRenderPassDescriptor()
+     {
+-        if( mCurrentRenderPassDescriptor )
++        if( mActiveRenderPassDescriptor )
++        {
++            mActiveRenderPassDescriptor->performStoreActions();
++            mActiveRenderPassDescriptor = 0;
++        }
++    }
++    //-------------------------------------------------------------------------
++    void VulkanRenderSystem::flushPendingClear()
++    {
++        // a clear without any draw after it: run an empty render pass that only clears
++        if( mCurrentRenderPassDescriptor && mCurrentRenderPassDescriptor->hasPendingClear() &&
++            mActiveDevice->mGraphicsQueue.getEncoderState() != VulkanQueue::EncoderGraphicsOpen )
+         {
+-            mCurrentRenderPassDescriptor->performStoreActions();
++            beginRenderPass();
++            endRenderPassDescriptor();
+         }
+     }
+     //-------------------------------------------------------------------------
+@@ -1436,11 +1454,25 @@ namespace Ogre
+     }
+     void VulkanRenderSystem::_setRenderTarget(RenderTarget *target)
+     {
++        VulkanRenderPassDescriptor* previous = mCurrentRenderPassDescriptor;
+         mActiveRenderTarget = target;
+ 
+         if (!target)
+             return;
+ 
++        VulkanRenderPassDescriptor* next = previous;
++        if(auto win = dynamic_cast<VulkanWindow*>(target))
++            next = win->getRenderPassDescriptor();
++        if(auto rtt = dynamic_cast<VulkanRenderTexture*>(target))
++            next = rtt->getRenderPassDescriptor();
++
++        if (next != previous)
++        {
++            // finish the previous target: its open render pass and a clear nothing drew after
++            endRenderPassDescriptor();
++            flushPendingClear();
++        }
++
+         if(auto win = dynamic_cast<VulkanWindow*>(target))
+         {
+             mCurrentRenderPassDescriptor = win->getRenderPassDescriptor();
+@@ -1453,7 +1485,36 @@ namespace Ogre
+     void VulkanRenderSystem::clearFrameBuffer(unsigned int buffers, const ColourValue& colour, float depth,
+                                               unsigned short stencil)
+     {
+-        mCurrentRenderPassDescriptor->setClearColour(colour);
+-        mCurrentRenderPassDescriptor->setClearDepth(depth);
++        auto rpd = mCurrentRenderPassDescriptor;
++        if (!rpd || !buffers)
++            return;
++
++        if (buffers & FBT_COLOUR)
++            rpd->setClearColour(colour);
++        if (buffers & FBT_DEPTH)
++            rpd->setClearDepth(depth);
++        if (buffers & FBT_STENCIL)
++            rpd->setClearStencil(stencil);
++
++        const bool passOpen =
++            mActiveDevice->mGraphicsQueue.getEncoderState() == VulkanQueue::EncoderGraphicsOpen &&
++            mActiveRenderPassDescriptor == rpd;
++        const bool wholeTarget = mActiveRenderTarget && mVkViewport.x == 0 && mVkViewport.y == 0 &&
++                                 mVkViewport.width == mActiveRenderTarget->getWidth() &&
++                                 mVkViewport.height == mActiveRenderTarget->getHeight();
++
++        if (!passOpen && wholeTarget)
++        {
++            // cheapest: the load operation of the next render pass clears
++            rpd->addPendingClear(buffers);
++            return;
++        }
++
++        // a clear after draws or of a part of the target (like glClear with a scissor)
++        if (!passOpen)
++            beginRenderPass();
++        VkRect2D rect = {{int32(mVkViewport.x), int32(mVkViewport.y)},
++                         {uint32(mVkViewport.width), uint32(mVkViewport.height)}};
++        rpd->clearAttachments(buffers, rect);
+     }
+ }  // namespace Ogre
+-- 
+2.47.3
+

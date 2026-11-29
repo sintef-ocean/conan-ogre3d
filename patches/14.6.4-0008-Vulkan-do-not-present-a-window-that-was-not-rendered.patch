@@ -1,0 +1,51 @@
+From 64abf632949127f14c464baea30f5d0c1b77ec0d Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:12:34 +0100
+Subject: [PATCH 08/14] Vulkan: do not present a window that was not rendered
+ to
+
+swapBuffers set the status to SwapchainUsedInRendering before testing it,
+so the early return for a window that nothing rendered to never ran. Such
+a window (e.g. a hidden one while rendering to textures) was presented
+with its image in an undefined layout, and nothing waited on its acquire
+semaphore, which was later passed to vkAcquireNextImageKHR while still
+signaled (VUID-vkAcquireNextImageKHR-semaphore-01286,
+VUID-VkPresentInfoKHR-pImageIndices-01430).
+
+Keep the acquired image for the next frame instead, but still submit the
+work recorded for the frame.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanWindow.cpp | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp b/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
+index 46fda90aa..9484610b4 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
+@@ -608,12 +608,17 @@ namespace Ogre
+     //-------------------------------------------------------------------------
+     void VulkanWindow::swapBuffers( void )
+     {
+-        mSwapchainStatus = SwapchainUsedInRendering;
+         if( mSwapchainStatus == SwapchainAcquired || mSwapchainStatus == SwapchainPendingSwap )
+         {
+-            // Ogre never rendered to this window. There's nothing to present.
+-            // Pass the currently acquired swapchain onto the next frame.
+-            // Or alternatively, swapBuffers was called twice in a row
++            // Ogre never rendered to this window (e.g. a hidden window while rendering to
++            // textures). There's nothing to present: the image is still in an undefined layout
++            // and nothing waited on its acquire semaphore. Pass the currently acquired image onto
++            // the next frame. Or alternatively, swapBuffers was called twice in a row.
++            if( mSwapchainStatus == SwapchainAcquired )
++            {
++                // still end the frame, so that the work recorded for it is submitted
++                mDevice->commitAndNextCommandBuffer( SubmissionType::NewFrameIdx );
++            }
+             return;
+         }
+ 
+-- 
+2.47.3
+

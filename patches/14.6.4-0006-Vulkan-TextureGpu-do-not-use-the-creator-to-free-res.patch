@@ -1,0 +1,66 @@
+From c09033e293ffaf73c8e23e2023a0508945db10f5 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:18:52 +0100
+Subject: [PATCH 06/14] Vulkan: TextureGpu - do not use the creator to free
+ resources
+
+Since 875cd2432 ResourceManager::removeAll clears the creator of the
+resources it removes, but TextureManager still holds textures (e.g. the
+warning texture) that are released in its destructor afterwards.
+VulkanTextureGpu got its device through the creator in
+freeInternalResourcesImpl and crashed at shutdown. Keep the device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h | 2 ++
+ RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp   | 7 +++----
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h b/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
+index 121de6ff7..78e088c45 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
+@@ -112,6 +112,8 @@ namespace Ogre
+         /// Only used when hasMsaaExplicitResolves() == false
+         VkImage mMsaaTextureName;
+         VmaAllocation mMsaaAllocation;
++        /// kept, since mCreator is cleared when the manager removes all resources (shutdown)
++        VulkanDevice* mDevice;
+     public:
+         /// The current layout we're in. Including any internal stuff.
+         VkImageLayout mCurrLayout;
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index 54643fec3..988ebc571 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -177,6 +177,7 @@ namespace Ogre
+         mAllocation(VK_NULL_HANDLE),
+         mMsaaTextureName( 0 ),
+         mMsaaAllocation(VK_NULL_HANDLE),
++        mDevice( static_cast<VulkanTextureGpuManager*>( textureManager )->getDevice() ),
+         mCurrLayout( VK_IMAGE_LAYOUT_UNDEFINED ),
+         mNextLayout( VK_IMAGE_LAYOUT_UNDEFINED )
+     {
+@@ -297,8 +298,7 @@ namespace Ogre
+         // then the 1st endCopyEncoder will set mCurrLayout to SHADER_READ_ONLY_OPTIMAL because
+         // it thinks it changed the layout of the current mFinalTextureName, but it actually
+         // changed the layout of the previous mFinalTextureName which is scheduled to be destroyed
+-        auto textureManager = static_cast<VulkanTextureGpuManager*>(mCreator);
+-        VulkanDevice *device = textureManager->getDevice();
++        VulkanDevice *device = mDevice;
+         device->mGraphicsQueue.notifyTextureDestroyed( this );
+ 
+         vkDestroyImageView(device->mDevice, mDefaultDisplaySrv, 0);
+@@ -706,8 +706,7 @@ namespace Ogre
+         if(!mMsaaTextureName)
+             return;
+ 
+-        VulkanDevice *device = static_cast<VulkanTextureGpuManager*>(mCreator)->getDevice();
+-        vmaDestroyImage(device->getAllocator(), mMsaaTextureName, mMsaaAllocation);
++        vmaDestroyImage(mDevice->getAllocator(), mMsaaTextureName, mMsaaAllocation);
+     }
+ 
+     VulkanRenderTexture::VulkanRenderTexture(const String& name, HardwarePixelBuffer* buffer, uint32 slice,
+-- 
+2.47.3
+

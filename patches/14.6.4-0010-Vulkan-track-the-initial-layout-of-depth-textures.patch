@@ -1,0 +1,31 @@
+From c14c0ed93ceef31ec1916470f51f0484ebddad5f Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:17:46 +0100
+Subject: [PATCH 10/14] Vulkan: track the initial layout of depth textures
+
+Depth textures are transitioned to DEPTH_STENCIL_ATTACHMENT_OPTIMAL at
+creation, but mCurrLayout claimed SHADER_READ_ONLY_OPTIMAL.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index 988ebc571..50fad1e44 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -269,8 +269,8 @@ namespace Ogre
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 0, 0u, 0, 0u, 0, 1u, &imageBarrier );
+ 
+-        mCurrLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-        mNextLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        mCurrLayout = imageBarrier.newLayout;
++        mNextLayout = imageBarrier.newLayout;
+ 
+         // create
+         createSurfaceList();
+-- 
+2.47.3
+

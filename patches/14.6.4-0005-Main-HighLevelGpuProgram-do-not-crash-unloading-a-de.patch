@@ -1,0 +1,35 @@
+From 0a554b82aa0dd6fdcabce5863883a145e514c90f Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:09:37 +0100
+Subject: [PATCH 05/14] Main: HighLevelGpuProgram - do not crash unloading a
+ detached delegate
+
+Since 875cd2432 ResourceManager::removeAll clears the creator of the
+resources it removes. ResourceGroupManager::shutdownAll removes the GPU
+programs before the materials, so a GLSLang (or other delegating) program
+that a material still references is unloaded later with a delegate whose
+creator is null, which crashed in ~Root under Vulkan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ OgreMain/src/OgreHighLevelGpuProgram.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/OgreMain/src/OgreHighLevelGpuProgram.cpp b/OgreMain/src/OgreHighLevelGpuProgram.cpp
+index 9468292a9..5a59c5019 100644
+--- a/OgreMain/src/OgreHighLevelGpuProgram.cpp
++++ b/OgreMain/src/OgreHighLevelGpuProgram.cpp
+@@ -99,7 +99,9 @@ namespace Ogre
+     {   
+         if (mAssemblerProgram)
+         {
+-            mAssemblerProgram->getCreator()->remove(mAssemblerProgram);
++            // the creator is null if the manager already removed all its resources (shutdown)
++            if (auto creator = mAssemblerProgram->getCreator())
++                creator->remove(mAssemblerProgram);
+             mAssemblerProgram.reset();
+         }
+ 
+-- 
+2.47.3
+
