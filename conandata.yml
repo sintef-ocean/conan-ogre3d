@@ -253,6 +253,7 @@ patches:
     - patch_file: patches/14.6.4-0020-GLSLang-reflect-the-std140-stride-of-uniform-block-a.patch
     - patch_file: patches/14.6.4-0021-Vulkan-create-the-depth-view-of-a-cube-face-or-array.patch
     - patch_file: patches/14.6.4-0022-Vulkan-place-texture-coordinates-at-TEXCOORD0-their-.patch
+    - patch_file: patches/14.6.4-0023-Vulkan-give-vertex-shader-inputs-without-an-attribut.patch
   14.6.2:
     - patch_file: patches/14.6.2-0001-Set-rpath-with-origin-variants.patch
     - patch_file: patches/14.6.2-0002-Remove-absolute-paths-from-ogre-config.patch

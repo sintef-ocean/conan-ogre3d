@@ -1,0 +1,278 @@
+From 2e2e8b3c4b6a8a23f93724e16f889479377bf3b2 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 17:24:35 +0100
+Subject: [PATCH] Vulkan: give vertex shader inputs without an attribute (0, 0,
+ 0, 1)
+
+A vertex shader input that the vertex declaration does not supply (e.g. a
+shader that declares a colour, drawn with a mesh without vertex colours)
+reads the current generic attribute value, (0, 0, 0, 1), in GL. Vulkan
+requires an attribute for every input
+(VUID-VkGraphicsPipelineCreateInfo-Input-07904) and leaves the value
+undefined otherwise.
+
+Read the inputs of vertex programs from their SPIR-V, and give the
+locations that the declaration does not cover an attribute that reads
+(0, 0, 0, 1) from a small constant buffer at a spare binding with a stride
+of 0, as floats or integers to match the input.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Vulkan/include/OgreVulkanProgram.h        | 13 ++++
+ .../Vulkan/include/OgreVulkanRenderSystem.h   |  5 ++
+ .../Vulkan/src/OgreVulkanProgram.cpp          | 77 +++++++++++++++++++
+ .../Vulkan/src/OgreVulkanRenderSystem.cpp     | 54 +++++++++++++
+ 4 files changed, 149 insertions(+)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanProgram.h b/RenderSystems/Vulkan/include/OgreVulkanProgram.h
+index e298b55f9..0456fba97 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanProgram.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanProgram.h
+@@ -54,6 +54,18 @@ namespace Ogre
+ 
+         uint32 getDrawIdLocation() const { return mDrawIdLocation; }
+ 
++        /// An input of a vertex program, read from its SPIR-V
++        struct VertexInput
++        {
++            uint32 location;
++            /// the number of locations it takes (e.g. 4 for a mat4)
++            uint32 numLocations;
++            /// 'f' float, 'i' signed and 'u' unsigned integer, 'd' double
++            char baseType;
++        };
++        /// The inputs with a location of a vertex program (no built-ins)
++        const std::vector<VertexInput>& getVertexInputs() const { return mVertexInputs; }
++
+     private:
+         void loadFromSource() override;
+         void unloadImpl() override;
+@@ -61,6 +73,7 @@ namespace Ogre
+         VulkanDevice *mDevice;
+         VkShaderModule mShaderModule;
+         uint32 mDrawIdLocation;
++        std::vector<VertexInput> mVertexInputs;
+     };
+ 
+     /** Factory class for Vulkan programs. */
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+index 203da466d..46e5ca551 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+@@ -66,6 +66,10 @@ namespace Ogre
+         std::vector<String> mDevices;
+ 
+         HardwareBufferPtr mAutoParamsBuffer;
++        /// (0, 0, 0, 1) as floats and as integers, for vertex inputs the declaration does not supply
++        HardwareBufferPtr mConstantAttribBuffer;
++        /// the vertex program that is bound, to find its inputs
++        VulkanProgram* mBoundVertexProgram = nullptr;
+         uint32 mAutoParamsBufferPos;
+         /// bytes of the auto params buffer used by each frame in flight
+         std::vector<uint32> mAutoParamsBufferUsage;
+@@ -154,6 +158,7 @@ namespace Ogre
+         std::vector<VkBuffer> mBoundVertexBuffers;
+         VkBuffer mBoundIndexBuffer;
+         VkIndexType mBoundIndexType;
++        bool mConstantAttribBound;
+         VkPipeline mBoundPipeline;
+         VkDescriptorSet mBoundDescriptorSet;
+         std::array<uint32, 2> mBoundUBODynOffsets;
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanProgram.cpp b/RenderSystems/Vulkan/src/OgreVulkanProgram.cpp
+index 80b79a1ac..8d4d66877 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanProgram.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanProgram.cpp
+@@ -42,6 +42,79 @@ THE SOFTWARE.
+ 
+ namespace Ogre
+ {
++    /// Reads the inputs with a Location decoration of a vertex shader from its SPIR-V
++    static void parseVertexInputs(const uint32* code, size_t numWords, std::vector<VulkanProgram::VertexInput>& inputs)
++    {
++        enum
++        {
++            OP_TYPE_INT = 21,
++            OP_TYPE_FLOAT = 22,
++            OP_TYPE_VECTOR = 23,
++            OP_TYPE_MATRIX = 24,
++            OP_TYPE_POINTER = 32,
++            OP_VARIABLE = 59,
++            OP_DECORATE = 71,
++            DECORATION_LOCATION = 30,
++            STORAGE_CLASS_INPUT = 1
++        };
++        struct TypeInfo
++        {
++            char baseType;
++            uint32 numLocations;
++        };
++        std::map<uint32, uint32> locations;       // id -> location
++        std::map<uint32, uint32> pointeeTypes;    // pointer type id -> pointee type id
++        std::map<uint32, TypeInfo> types;         // type id -> info
++        std::vector<std::pair<uint32, uint32>> variables; // (id, pointer type id) of the inputs
++
++        for (size_t i = 5; i < numWords;) // skip the header
++        {
++            const uint32* w = code + i;
++            const uint32 opcode = w[0] & 0xFFFF, wordCount = w[0] >> 16;
++            if (wordCount == 0 || i + wordCount > numWords)
++                break;
++            switch (opcode)
++            {
++            case OP_DECORATE:
++                if (wordCount >= 4 && w[2] == DECORATION_LOCATION)
++                    locations[w[1]] = w[3];
++                break;
++            case OP_TYPE_INT:
++                types[w[1]] = {w[3] ? 'i' : 'u', 1};
++                break;
++            case OP_TYPE_FLOAT:
++                types[w[1]] = {w[2] == 64 ? 'd' : 'f', 1};
++                break;
++            case OP_TYPE_VECTOR:
++                types[w[1]] = {types[w[2]].baseType, 1};
++                break;
++            case OP_TYPE_MATRIX:
++                types[w[1]] = {types[w[2]].baseType, w[3]};
++                break;
++            case OP_TYPE_POINTER:
++                if (w[2] == STORAGE_CLASS_INPUT)
++                    pointeeTypes[w[1]] = w[3];
++                break;
++            case OP_VARIABLE:
++                if (w[3] == STORAGE_CLASS_INPUT)
++                    variables.push_back({w[2], w[1]});
++                break;
++            }
++            i += wordCount;
++        }
++
++        for (const auto& var : variables)
++        {
++            auto location = locations.find(var.first); // built-ins have no location
++            auto pointee = pointeeTypes.find(var.second);
++            if (location == locations.end() || pointee == pointeeTypes.end())
++                continue;
++            auto type = types.find(pointee->second);
++            if (type == types.end())
++                continue;
++            inputs.push_back({location->second, type->second.numLocations, type->second.baseType});
++        }
++    }
+     //-----------------------------------------------------------------------
+     VulkanProgram::VulkanProgram( ResourceManager *creator, const String &name, ResourceHandle handle,
+                                   const String &group, bool isManual, ManualResourceLoader *loader,
+@@ -74,6 +147,10 @@ namespace Ogre
+         moduleCi.pCode = (const uint32*)mSource.data();
+         OGRE_VK_CHECK(vkCreateShaderModule(mDevice->mDevice, &moduleCi, 0, &mShaderModule));
+ 
++        mVertexInputs.clear();
++        if (mType == GPT_VERTEX_PROGRAM)
++            parseVertexInputs(moduleCi.pCode, moduleCi.codeSize / 4, mVertexInputs);
++
+         setObjectName(mDevice->mDevice, (uint64_t)mShaderModule, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT,
+                       mName.c_str());
+     }
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index f3df174d7..e9d2275b1 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -285,6 +285,7 @@ namespace Ogre
+         RenderSystem::shutdown();
+ 
+         mAutoParamsBuffer.reset();
++        mConstantAttribBuffer.reset();
+ 
+         OGRE_DELETE mHardwareBufferManager;
+         mHardwareBufferManager = 0;
+@@ -814,6 +815,13 @@ namespace Ogre
+ 
+             // allocate 1.5MB buffer. Holds e.g. 1024 batches of 512 bytes for 3 frames-in-flight
+             resizeAutoParamsBuffer(1024 * 512 * 3);
++
++            // what GL gives vertex shader inputs that have no attribute: (0, 0, 0, 1)
++            const float constantFloats[4] = {0, 0, 0, 1};
++            const int32 constantInts[4] = {0, 0, 0, 1};
++            mConstantAttribBuffer = mHardwareBufferManager->createVertexBuffer(16, 2, HBU_CPU_TO_GPU, false);
++            mConstantAttribBuffer->writeData(0, 16, constantFloats);
++            mConstantAttribBuffer->writeData(16, 16, constantInts);
+             mAutoParamsBufferUsage.resize(mActiveDevice->mGraphicsQueue.mNumFramesInFlight);
+ 
+             resetAllBindings();
+@@ -1097,6 +1105,42 @@ namespace Ogre
+             mVertexBuffers.push_back(b);
+         }
+ 
++        // Vertex shader inputs that the declaration does not supply read (0, 0, 0, 1), like the
++        // current generic attribute value in GL; Vulkan requires an attribute for each input.
++        // They read a constant buffer at a spare binding with a stride of 0.
++        static const uint32 CONSTANT_ATTRIB_BINDING = 15;
++        bool needsConstantAttribs = false;
++        if (mBoundVertexProgram && !mProgramBound[GPT_MESH_PROGRAM])
++        {
++            for (const auto& input : mBoundVertexProgram->getVertexInputs())
++            {
++                if (input.baseType == 'd')
++                    continue; // 64-bit inputs need a double format; not supported
++                for (uint32 location = input.location; location < input.location + input.numLocations; ++location)
++                {
++                    if (std::any_of(mVertexInputs.begin(), mVertexInputs.end(),
++                                    [location](const VkVertexInputAttributeDescription& d)
++                                    { return d.location == location; }))
++                        continue;
++                    VkVertexInputAttributeDescription desc;
++                    desc.location = location;
++                    desc.binding = CONSTANT_ATTRIB_BINDING;
++                    desc.format = input.baseType == 'f'   ? VK_FORMAT_R32G32B32A32_SFLOAT
++                                  : input.baseType == 'i' ? VK_FORMAT_R32G32B32A32_SINT
++                                                          : VK_FORMAT_R32G32B32A32_UINT;
++                    desc.offset = input.baseType == 'f' ? 0 : 16;
++                    mVertexInputs.push_back(desc);
++                    needsConstantAttribs = true;
++                }
++            }
++        }
++        if (needsConstantAttribs)
++        {
++            OgreAssert(mBufferBindings.empty() || mBufferBindings.back().binding < CONSTANT_ATTRIB_BINDING,
++                       "vertex buffer source too high");
++            mBufferBindings.push_back({CONSTANT_ATTRIB_BINDING, 0, VK_VERTEX_INPUT_RATE_VERTEX});
++        }
++
+         VkDeviceSize offsets[15] = {};
+ 
+         vertexFormatCi.pVertexAttributeDescriptions = mVertexInputs.data();
+@@ -1114,6 +1158,13 @@ namespace Ogre
+             mBoundVertexBuffers = mVertexBuffers;
+         }
+ 
++        if (needsConstantAttribs && !mConstantAttribBound)
++        {
++            VkBuffer b = mConstantAttribBuffer->_getImpl<VulkanHardwareBuffer>()->getVkBuffer();
++            vkCmdBindVertexBuffers(cmdBuffer, CONSTANT_ATTRIB_BINDING, 1, &b, offsets);
++            mConstantAttribBound = true;
++        }
++
+         if(op.useIndexes)
+         {
+             auto itype = VkIndexType(op.indexData->indexBuffer->getType());
+@@ -1171,6 +1222,8 @@ namespace Ogre
+     {
+         auto shader = static_cast<VulkanProgram*>(prg);
+         shaderStages[prg->getType() % GPT_PIPELINE_COUNT] = shader->getPipelineShaderStageCi();
++        if (prg->getType() == GPT_VERTEX_PROGRAM)
++            mBoundVertexProgram = shader;
+         mBoundGpuPrograms[prg->getType()] = prg->_getHash();
+ 
+         RenderSystem::bindGpuProgram(prg);
+@@ -1267,6 +1320,7 @@ namespace Ogre
+         mBoundVertexBuffers.clear();
+         mBoundIndexBuffer = VK_NULL_HANDLE;
+         mBoundIndexType = VK_INDEX_TYPE_MAX_ENUM;
++        mConstantAttribBound = false;
+         mBoundPipeline = VK_NULL_HANDLE;
+         mBoundDescriptorSet = VK_NULL_HANDLE;
+         mBoundUBODynOffsets = {};
+-- 
+2.47.3
+
