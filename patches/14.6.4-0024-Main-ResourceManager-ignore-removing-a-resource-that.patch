@@ -1,0 +1,35 @@
+From f36938bbfe4f02f025671db7525d2825fda6fb3d Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 21:07:30 +0100
+Subject: [PATCH] Main: ResourceManager - ignore removing a resource that
+ removeAll detached
+
+Since 875cd2432, removeAll() clears the creator of the resources it drops.
+Removing such a resource later, e.g. RTShader::ShaderGenerator::destroy()
+after ResourceGroupManager::shutdownAll(), threw 'was not created by the
+GpuProgram ResourceManager' with OGRE_RESOURCEMANAGER_STRICT. The manager
+no longer tracks the resource, so there is nothing to remove.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ OgreMain/src/OgreResourceManager.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/OgreMain/src/OgreResourceManager.cpp b/OgreMain/src/OgreResourceManager.cpp
+index c1b04c1c7..f8347138a 100644
+--- a/OgreMain/src/OgreResourceManager.cpp
++++ b/OgreMain/src/OgreResourceManager.cpp
+@@ -167,6 +167,10 @@ namespace Ogre {
+     {
+         OgreAssert(res, "attempting to remove nullptr");
+ 
++        // removeAll() detached the resource already, e.g. during ResourceGroupManager::shutdownAll()
++        if (!res->getCreator())
++            return;
++
+ #if OGRE_RESOURCEMANAGER_STRICT
+         if (res->getCreator() != this)
+             OGRE_EXCEPT(Exception::ERR_INVALIDPARAMS, "Resource '" + res->getName() + "' was not created by the '" +
+-- 
+2.47.3
+
