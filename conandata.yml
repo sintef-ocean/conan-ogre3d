@@ -255,6 +255,7 @@ patches:
     - patch_file: patches/14.6.4-0022-Vulkan-place-texture-coordinates-at-TEXCOORD0-their-.patch
     - patch_file: patches/14.6.4-0023-Vulkan-give-vertex-shader-inputs-without-an-attribut.patch
     - patch_file: patches/14.6.4-0024-Main-ResourceManager-ignore-removing-a-resource-that.patch
+    - patch_file: patches/14.6.4-0025-Vulkan-wait-for-the-device-before-destroying-the-swa.patch
   14.6.2:
     - patch_file: patches/14.6.2-0001-Set-rpath-with-origin-variants.patch
     - patch_file: patches/14.6.2-0002-Remove-absolute-paths-from-ogre-config.patch

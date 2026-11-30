@@ -1,0 +1,39 @@
+From fcc37eac32c03b2798b70302710d6b2709133100 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Mon, 30 Nov 2026 10:51:29 +0100
+Subject: [PATCH] Vulkan: wait for the device before destroying the swapchain
+
+destroySwapchain() waited for the image fences, which cover the submitted
+command buffers but not the presents that wait on the render finished
+semaphores. Destroying a window right after its last present (e.g.
+destroyRenderTarget before Root::shutdown) destroyed semaphores still in
+use (VUID-vkDestroySemaphore-semaphore-05149). Wait for the device instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanWindow.cpp | 9 +++------
+ 1 file changed, 3 insertions(+), 6 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp b/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
+index 9484610b4..efdde66bd 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanWindow.cpp
+@@ -286,12 +286,9 @@ namespace Ogre
+     //-------------------------------------------------------------------------
+     void VulkanWindow::destroySwapchain( void )
+     {
+-        for(auto imf : mImageFences)
+-        {
+-            if(imf == VK_NULL_HANDLE)
+-                continue;
+-            OGRE_VK_CHECK(vkWaitForFences(mDevice->mDevice, 1, &imf, VK_TRUE, UINT64_MAX));
+-        }
++        // the fences cover the submitted command buffers, not the presents that wait on
++        // mRenderFinishedSemaphores; wait for the queues before destroying the semaphores
++        vkDeviceWaitIdle(mDevice->mDevice);
+ 
+         mTexture->unload();
+         mDepthTexture->unload();
+-- 
+2.47.3
+
