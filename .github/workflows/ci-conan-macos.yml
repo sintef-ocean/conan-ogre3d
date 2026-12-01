@@ -32,6 +32,9 @@ jobs:
           echo "pkg_name=$(conan inspect -f json . | jq .name -r)" >> $GITHUB_ENV
           conan config install ${{ env.CONFIG_URL }}  --type git -sf conan2.0
           conan config install ${{ env.CONFIG_URL }}  --type git -sf profiles -tf profiles
+          # fewer download retries than conan-configs, so that an unresponsive mirror (savannah for
+          # freetype) fails within minutes and conan moves on to the next URL
+          printf '\ncore.download:retry = 2\ncore.net.http:max_retries = 2\n' >> "$(conan config home)/global.conf"
       - name: Conan create
         run: |
           conan create -s:b build_type=${{ matrix.build_type }} -s:h build_type=${{ matrix.build_type }} \
