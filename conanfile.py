@@ -100,7 +100,7 @@ class Ogre3dConan(ConanFile):
         "rendersystem_opengl3": True,
         "rendersystem_opengles": False,
         "rendersystem_tiny": False,
-        "rendersystem_vulkan": False,
+        "rendersystem_vulkan": True,
         "with_moltenvk": True,
         "plugin_assimp": True,
         "plugin_bsp": True,
@@ -218,6 +218,19 @@ class Ogre3dConan(ConanFile):
         self.options["openexr/*"].shared = False
         self.options["glslang/*"].shared = False
         self.options["bullet3/*"].shared = False
+
+        if self.options.with_sdl:
+            if self.settings.os == "Linux":
+                # Ogre initialises only SDL video and game controller, never audio. SDL's pulse
+                # backend pulls in pulseaudio (and libsndfile, ogg, vorbis, flac, mp3lame), alsa
+                # pulls in libalsa.
+                self.options["sdl/*"].pulse = False
+                self.options["sdl/*"].alsa = False
+            if self.settings.os == "Windows":
+                # One SDL in the process: a static SDL is a separate copy in OgreBites.dll and in
+                # the application (DLLs do not share static symbols); the second copy cannot
+                # register its window class, and events are read through the wrong copy.
+                self.options["sdl/*"].shared = True
 
         if self.options.with_qt in ["5", "6"]:
             self.output.warn("Qt required to be shared for now")

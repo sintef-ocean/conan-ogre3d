@@ -77,6 +77,10 @@ conflicting imgui version in the dependency graph is reported.
 
 ### Wayland (Linux)
 
+With `with_sdl=True`, the recipe sets two `sdl` options. On Linux, `pulse` and `alsa` are
+turned off, since Ogre never initialises SDL's audio. On Windows, `sdl` is made shared, so that
+`OgreBites.dll` and the application use the same SDL. A consumer can still override both.
+
 With `with_wayland=True`, Ogre's EGL window support is built for Wayland instead of X11; one
 build cannot do both. Ogre needs `externalWlDisplay` and `externalWlSurface`, e.g. from SDL's
 Wayland video driver. `wayland` is made shared, so that SDL, Ogre and Mesa's EGL use the same
@@ -111,7 +115,7 @@ the process: SDL and Mesa load it by name and get the copy that is already loade
 | rendersystem_opengl3            | [True, False]     | True    |
 | rendersystem_opengles           | [True, False]     | False   |
 | rendersystem_tiny               | [True, False]     | False   |
-| rendersystem_vulkan             | [True, False]     | False   |
+| rendersystem_vulkan             | [True, False]     | True    |
 | with_moltenvk (Macos, vulkan)   | [True, False]     | True    |
 | plugin_assimp                   | [True, False]     | True    |
 | plugin_bsp                      | [True, False]     | True    |
