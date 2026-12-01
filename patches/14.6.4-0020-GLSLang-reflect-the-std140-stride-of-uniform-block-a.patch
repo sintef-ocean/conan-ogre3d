@@ -1,0 +1,43 @@
+From ce245d533d3c1ddb58682fd1745c5cd7ae17b25b Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 16:09:54 +0100
+Subject: [PATCH 20/21] GLSLang: reflect the std140 stride of uniform block
+ arrays
+
+Arrays in the OgreUniforms block have a std140 stride of at least a vec4
+per element, also for float, int and bool arrays, but a float array was
+reflected with an element size of 1 (and so with a quarter of its size).
+Use the reflected array stride as the element size; setNamedConstant
+writes the values of the elements at that stride.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ PlugIns/GLSLang/src/OgreGLSLang.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/PlugIns/GLSLang/src/OgreGLSLang.cpp b/PlugIns/GLSLang/src/OgreGLSLang.cpp
+index 1f74ba3cd..e2939cc2f 100644
+--- a/PlugIns/GLSLang/src/OgreGLSLang.cpp
++++ b/PlugIns/GLSLang/src/OgreGLSLang.cpp
+@@ -505,10 +505,16 @@ void GLSLangProgram::prepareImpl()
+         // std140 pads array elements and matrix columns to a vec4. A single vec2 or vec3 is not
+         // padded: the next scalar follows it directly (at +8 or +12 bytes), so writing a padded
+         // vector (e.g. camera_position, x y z 1) would overwrite that scalar.
++        // GpuProgramParameters::setNamedConstant writes the values of an array at this stride.
+         auto elementSize = GpuConstantDefinition::getElementSize(def.constType, false);
+-        bool isArray = program.getUniform(i).arrayStride > 0;
+-        bool doPadding = isUBO && elementSize > 1 && (isArray || elementSize > 3);
++        auto arrayStride = program.getUniform(i).arrayStride;
++        bool doPadding = isUBO && elementSize > 3;
+         def.elementSize = GpuConstantDefinition::getElementSize(def.constType, doPadding);
++        if (isUBO && arrayStride > 0)
++        {
++            // the std140 stride of the array, including the scalars, which take a vec4 each
++            def.elementSize = arrayStride / 4;
++        }
+ 
+         mConstantDefs->bufferSize += def.arraySize * def.elementSize;
+         mConstantDefs->map.emplace(program.getUniformName(i), def);
+-- 
+2.47.3
+

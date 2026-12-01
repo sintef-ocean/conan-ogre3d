@@ -1,5 +1,9 @@
 ---
 sources:
+  14.6.4:
+    sha256: 5041f85f2d85c09d51882bc4ee0d8c6cc607256c2f19c391e971853cb4fcc2a7
+    url:
+      - https://github.com/OGRECave/ogre/archive/refs/tags/v14.6.4.tar.gz
   14.6.2:
     sha256: 704ebb08c0d844984ea3534bdf4e164301f7f00baacb6f05f7d118135dc06149
     url:
@@ -30,6 +34,32 @@ sources:
       - https://github.com/OGRECave/ogre/archive/refs/tags/v13.6.5.tar.gz
 
 dependencies:
+  14.6.4:
+    assimp: 6.0.5
+    bullet3: 3.25
+    egl: system
+    freeimage: 3.18.0
+    freetype: 2.14.3
+    glslang: 1.4.357.0
+    gtest: 1.18.0
+    cmake: "[>=3.16 <5]"
+    imgui: 1.92.9b
+    openexr: 2.5.9
+    opengl: system
+    openssl: "[>=1.1 <4]"
+    pugixml: 1.14
+    qt5: "[>=5.15 <6]"
+    qt6: "[>=6.1]"
+    sdl: "2.32.10"
+    swig: "[>=4 <5]"
+    vulkan-loader: 1.4.357.0
+    wayland: 1.24.0
+    xkbcommon: 1.13.1
+    xorg: system
+    zlib: "[>=1.2.11 <2]"
+    libjpeg: 9f
+    libpng: 1.6.58
+    moltenvk: 1.4.2
   14.6.2:
     assimp: 6.0.5
     bullet3: 3.25
@@ -55,6 +85,7 @@ dependencies:
     zlib: "[>=1.2.11 <2]"
     libjpeg: 9f
     libpng: 1.6.58
+    moltenvk: 1.4.2
   14.6.1:
     assimp: 6.0.5
     bullet3: 3.25
@@ -80,6 +111,7 @@ dependencies:
     zlib: "[>=1.2.11 <2]"
     libjpeg: 9f
     libpng: 1.6.58
+    moltenvk: 1.4.2
   14.5.2:
     assimp: 6.0.2
     bullet3: 3.25
@@ -201,6 +233,32 @@ dependencies:
     libpng: 1.6.46
 
 patches:
+  14.6.4:
+    - patch_file: patches/14.6.4-0001-Set-rpath-with-origin-variants.patch
+    - patch_file: patches/14.6.4-0002-Remove-absolute-paths-from-ogre-config.patch
+    - patch_file: patches/14.6.4-0003-Do-conanization-fixes.patch
+    - patch_file: patches/14.6.4-0004-Add-optional-imgui-32-bit-indices.patch
+    - patch_file: patches/14.6.4-0005-Main-HighLevelGpuProgram-do-not-crash-unloading-a-de.patch
+    - patch_file: patches/14.6.4-0006-Vulkan-TextureGpu-do-not-use-the-creator-to-free-res.patch
+    - patch_file: patches/14.6.4-0007-Vulkan-update-shared-parameters-before-writing-the-p.patch
+    - patch_file: patches/14.6.4-0008-Vulkan-do-not-present-a-window-that-was-not-rendered.patch
+    - patch_file: patches/14.6.4-0009-Vulkan-synchronise-render-pass-attachments-with-earl.patch
+    - patch_file: patches/14.6.4-0010-Vulkan-track-the-initial-layout-of-depth-textures.patch
+    - patch_file: patches/14.6.4-0011-Vulkan-load-render-pass-attachments-unless-a-clear-w.patch
+    - patch_file: patches/14.6.4-0012-Vulkan-delay-destroying-samplers-and-images-and-forg.patch
+    - patch_file: patches/14.6.4-0013-Vulkan-fix-transfer-synchronisation-and-buffer-usage.patch
+    - patch_file: patches/14.6.4-0014-Vulkan-count-auto-params-buffer-usage-per-frame-not-.patch
+    - patch_file: patches/14.6.4-0015-Vulkan-support-multisampled-render-textures.patch
+    - patch_file: patches/14.6.4-0016-GLSLang-do-not-pad-single-vec2-and-vec3-uniforms-in-.patch
+    - patch_file: patches/14.6.4-0017-Vulkan-start-depth-render-targets-in-SHADER_READ_ONL.patch
+    - patch_file: patches/14.6.4-0018-Vulkan-do-not-treat-the-depth-of-3D-textures-as-arra.patch
+    - patch_file: patches/14.6.4-0019-Main-GpuProgramParameters-write-array-elements-at-th.patch
+    - patch_file: patches/14.6.4-0020-GLSLang-reflect-the-std140-stride-of-uniform-block-a.patch
+    - patch_file: patches/14.6.4-0021-Vulkan-create-the-depth-view-of-a-cube-face-or-array.patch
+    - patch_file: patches/14.6.4-0022-Vulkan-place-texture-coordinates-at-TEXCOORD0-their-.patch
+    - patch_file: patches/14.6.4-0023-Vulkan-give-vertex-shader-inputs-without-an-attribut.patch
+    - patch_file: patches/14.6.4-0024-Main-ResourceManager-ignore-removing-a-resource-that.patch
+    - patch_file: patches/14.6.4-0025-Vulkan-wait-for-the-device-before-destroying-the-swa.patch
   14.6.2:
     - patch_file: patches/14.6.2-0001-Set-rpath-with-origin-variants.patch
     - patch_file: patches/14.6.2-0002-Remove-absolute-paths-from-ogre-config.patch

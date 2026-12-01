@@ -1,0 +1,133 @@
+From 47d13fe344efa45779f03d68ec356a0aca7d3f7b Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 15:49:19 +0100
+Subject: [PATCH] Vulkan: do not treat the depth of 3D textures as array layers
+
+Texture::getNumLayers() returns the depth of a 3D texture, and the Vulkan
+render system used it as the array layer count of its views, barriers and
+mipmap blits (VUID-VkImageViewCreateInfo-imageViewType-04973,
+VUID-VkImageMemoryBarrier-subresourceRange-01725). Uploads decided whether
+to generate the mipmaps by comparing the uploaded array layer with
+getNumLayers() - 1, which never matched for a 3D texture, so its mipmaps
+were never generated and stayed undefined.
+
+- Add VulkanTextureGpu::getNumArrayLayers(), 1 for 3D textures, and use it
+  for the image's views, barriers, mipmap blits and layered render targets.
+- Generate the mipmaps after the upload that reaches the last slice of the
+  top level (last cube face, last array layer, last depth slice), and not
+  after reading (the copy region was uninitialised then).
+- Upload several layers of a 2D array at once as array layers, not as
+  depth.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Vulkan/include/OgreVulkanTextureGpu.h      |  4 ++++
+ .../src/OgreVulkanRenderPassDescriptor.cpp     |  4 ++--
+ .../Vulkan/src/OgreVulkanTextureGpu.cpp        | 18 ++++++++++++------
+ 3 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h b/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
+index 78e088c45..6d1b2a971 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanTextureGpu.h
+@@ -146,6 +146,10 @@ namespace Ogre
+ 
+         VkImageLayout getCurrentLayout( void ) const { return mCurrLayout; }
+ 
++        /// The number of array layers of the Vulkan image: 6 for cube maps, the depth for 2D
++        /// arrays and 1 otherwise (unlike getNumLayers, which returns the depth of a 3D texture)
++        uint32 getNumArrayLayers() const { return mTextureType == TEX_TYPE_3D ? 1 : getNumLayers(); }
++
+         virtual void copyTo( TextureGpu *dst, const PixelBox &dstBox, uint8 dstMipLevel,
+                              const PixelBox &srcBox, uint8 srcMipLevel,
+                              bool keepResolvedTexSynced = true,
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+index 0dc52027e..6b11fb893 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderPassDescriptor.cpp
+@@ -291,7 +291,7 @@ namespace Ogre
+                 continue;
+ 
+             if (mColour[i]->getUsage() & TU_TARGET_ALL_LAYERS)
+-                layers = mColour[i]->getNumLayers();
++                layers = mColour[i]->getNumArrayLayers();
+ 
+             OGRE_ASSERT_HIGH( dynamic_cast<VulkanTextureGpu *>( mColour[i] ) );
+             VulkanTextureGpu *textureVulkan = static_cast<VulkanTextureGpu *>( mColour[i] );
+@@ -325,7 +325,7 @@ namespace Ogre
+             ++attachmentIdx;
+ 
+             if (mDepth->getUsage() & TU_TARGET_ALL_LAYERS)
+-                layers = mDepth->getNumLayers();
++                layers = mDepth->getNumArrayLayers();
+         }
+ 
+         fboDesc.mNumImageViews = attachmentIdx;
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index 094ad65e4..4378177a7 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -139,16 +139,22 @@ namespace Ogre
+ 
+             if (mParent->getTextureType() == TEX_TYPE_2D_ARRAY)
+             {
++                // the slices of the box are array layers
+                 region.imageSubresource.baseArrayLayer = mLockedBox.front;
++                region.imageSubresource.layerCount = mLockedBox.getDepth();
+                 region.imageOffset.z = 0;
++                region.imageExtent.depth = 1;
+             }
+ 
+             vkCmdCopyBufferToImage(device->mGraphicsQueue.mCurrentCmdBuffer, srcBuffer, mParent->getFinalTextureName(),
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+         }
+ 
+-        bool finalSlice = region.imageSubresource.baseArrayLayer == mParent->getNumLayers() - 1;
+-        if((mParent->getUsage() & TU_AUTOMIPMAP) && finalSlice)
++        // generate the mipmaps once the last slice of the top level is uploaded: the last face of
++        // a cube map, the last layer of an array, the last depth slice of a 3D texture
++        bool finalSlice = mParent->getTextureType() == TEX_TYPE_CUBE_MAP ? mFace == 5 : mLockedBox.back == mDepth;
++        if ((mParent->getUsage() & TU_AUTOMIPMAP) && mCurrentLockOptions != HBL_READ_ONLY && mLevel == 0 &&
++            finalSlice)
+             mParent->_autogenerateMipmaps();
+         mStagingBuffer.reset();
+     }
+@@ -284,7 +290,7 @@ namespace Ogre
+         // create
+         createSurfaceList();
+ 
+-        mDefaultDisplaySrv = _createView(0, 0, 0, getNumLayers());
++        mDefaultDisplaySrv = _createView(0, 0, 0, getNumArrayLayers());
+     }
+     //-----------------------------------------------------------------------------------
+     void VulkanTextureGpu::freeInternalResourcesImpl( void )
+@@ -435,7 +441,7 @@ namespace Ogre
+             device->mGraphicsQueue.getCopyEncoder( 0, this, true );
+         }
+ 
+-        const uint32 numSlices = getNumLayers();
++        const uint32 numSlices = getNumArrayLayers();
+ 
+         VkImageMemoryBarrier imageBarrier = getImageMemoryBarrier();
+ 
+@@ -604,7 +610,7 @@ namespace Ogre
+         if(mUsage & TU_TARGET_ALL_LAYERS)
+         {
+             imageViewCi.subresourceRange.baseArrayLayer = 0;
+-            imageViewCi.subresourceRange.layerCount = getNumLayers();
++            imageViewCi.subresourceRange.layerCount = getNumArrayLayers();
+         }
+ 
+         VkImageViewUsageCreateInfo flagRestriction = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+@@ -659,7 +665,7 @@ namespace Ogre
+         imageMemBarrier.subresourceRange.baseMipLevel = 0u;
+         imageMemBarrier.subresourceRange.levelCount = mNumMipmaps + 1;
+         imageMemBarrier.subresourceRange.baseArrayLayer = 0;
+-        imageMemBarrier.subresourceRange.layerCount = getNumLayers();
++        imageMemBarrier.subresourceRange.layerCount = getNumArrayLayers();
+         return imageMemBarrier;
+     }
+     //-----------------------------------------------------------------------------------
+-- 
+2.47.3
+

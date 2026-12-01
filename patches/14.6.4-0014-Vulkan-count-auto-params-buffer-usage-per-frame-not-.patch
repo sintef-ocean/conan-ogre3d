@@ -1,0 +1,66 @@
+From ab37972ae7048321dc688a1364f7f3131271a184 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:24:02 +0100
+Subject: [PATCH 14/14] Vulkan: count auto params buffer usage per frame, not
+ per render pass
+
+The usage of the current frame was reset whenever a render pass began, so
+a frame that wrote more constants than the buffer holds, over several
+render passes, wrapped around onto the constants of its own earlier
+draws, which had not executed yet, instead of growing the buffer.
+Reset the usage of a frame when its index is reused (its fence has
+signalled then).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h |  3 +++
+ RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp   | 11 ++++++++++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+index 399f103b1..203da466d 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+@@ -67,7 +67,10 @@ namespace Ogre
+ 
+         HardwareBufferPtr mAutoParamsBuffer;
+         uint32 mAutoParamsBufferPos;
++        /// bytes of the auto params buffer used by each frame in flight
+         std::vector<uint32> mAutoParamsBufferUsage;
++        /// the frame mAutoParamsBufferUsage was last written for
++        uint8 mAutoParamsFrameIdx = 0xFF;
+ 
+         void resizeAutoParamsBuffer(size_t size);
+ 
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index fbdab5302..8924ff101 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -1192,6 +1192,16 @@ namespace Ogre
+         auto sizeBytes = params->getConstantList().size();
+         if(sizeBytes && dstUBO < 2)
+         {
++            // A frame index is reused only after its fence signalled, so its previous data is
++            // free then. Count per frame, not per render pass: resetting at every render pass
++            // let a frame with much data wrap around onto its own, not yet executed, draws.
++            const uint8 frameIdx = mActiveDevice->mGraphicsQueue.mCurrentFrameIdx;
++            if (frameIdx != mAutoParamsFrameIdx)
++            {
++                mAutoParamsBufferUsage[frameIdx] = 0;
++                mAutoParamsFrameIdx = frameIdx;
++            }
++
+             auto step =
+                 alignToNextMultiple(sizeBytes, mDevice->mDeviceProperties.limits.minUniformBufferOffsetAlignment);
+             mUBOInfo[dstUBO].range = sizeBytes;
+@@ -1315,7 +1325,6 @@ namespace Ogre
+     {
+         // ensure scissor is set
+         vkCmdSetScissor(mActiveDevice->mGraphicsQueue.mCurrentCmdBuffer, 0u, 1, &mScissorRect);
+-        mAutoParamsBufferUsage[mActiveDevice->mGraphicsQueue.mCurrentFrameIdx] = 0;
+         executeRenderPassDescriptorDelayedActions();
+         // new render pass, possibly in a new command buffer
+         resetBoundState();
+-- 
+2.47.3
+

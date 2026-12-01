@@ -1,0 +1,363 @@
+From 1f6af24da94d247799deaf6a4d0a2e6600174b33 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:22:19 +0100
+Subject: [PATCH 12/14] Vulkan: delay destroying samplers and images, and
+ forget descriptor sets using them
+
+VulkanSampler::bind destroyed the previous sampler at once when its state
+changed, and VulkanTextureGpu destroyed its image and view at once, while
+recorded or in-flight command buffers could still use them, and while the
+descriptor set cache still held sets referring to them; a new object with
+a reused handle value then hit such a stale set. The cache was also keyed
+on a 32-bit hash alone, so a collision returned a wrong set.
+
+- Samplers, image views and images go to per-frame graveyards of the
+  graphics queue and are destroyed once that frame's fence signalled.
+- Destroying a sampler or image view drops the cached descriptor sets that
+  refer to it.
+- The descriptor set cache compares its full key.
+
+Validation reported this as 'bound VkSampler was destroyed' when a
+material's texture filtering changed between frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Vulkan/include/OgreVulkanQueue.h          | 13 +++
+ .../Vulkan/include/OgreVulkanRenderSystem.h   | 20 +++-
+ .../include/OgreVulkanTextureGpuManager.h     |  4 +-
+ RenderSystems/Vulkan/src/OgreVulkanQueue.cpp  | 25 +++++
+ .../Vulkan/src/OgreVulkanRenderSystem.cpp     | 92 +++++++++++++++++--
+ .../Vulkan/src/OgreVulkanTextureGpu.cpp       |  7 +-
+ .../src/OgreVulkanTextureGpuManager.cpp       | 16 +++-
+ 7 files changed, 156 insertions(+), 21 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanQueue.h b/RenderSystems/Vulkan/include/OgreVulkanQueue.h
+index 0b19b6bd0..410b2132d 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanQueue.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanQueue.h
+@@ -60,6 +60,9 @@ namespace Ogre
+ 
+             std::vector<std::pair<VkBuffer, VmaAllocation>> mBufferGraveyard;
+             std::vector<std::shared_ptr<VulkanDescriptorPool>> mDescriptorPoolGraveyard;
++            std::vector<std::pair<VkImage, VmaAllocation>> mImageGraveyard;
++            std::vector<VkImageView> mImageViewGraveyard;
++            std::vector<VkSampler> mSamplerGraveyard;
+         };
+ 
+         enum EncoderState
+@@ -183,6 +186,16 @@ namespace Ogre
+         void destroy( void );
+ 
+         void queueForDeletion(VkBuffer buffer, VmaAllocation allocation);
++
++        /// destroyed once the GPU is done with the current frame (images, their views and
++
++        /// samplers may still be referenced by recorded or in-flight command buffers)
++
++        void queueForDeletion(VkImage image, VmaAllocation allocation);
++
++        void queueForDeletion(VkImageView imageView);
++
++        void queueForDeletion(VkSampler sampler);
+         void queueForDeletion(const std::shared_ptr<VulkanDescriptorPool>& descriptorPool);
+     protected:
+         void newCommandBuffer( void );
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+index 1bdfe3283..399f103b1 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanRenderSystem.h
+@@ -123,7 +123,20 @@ namespace Ogre
+         VkRect2D   mScissorRect;
+         VkPipelineViewportStateCreateInfo viewportStateCi;
+ 
+-        std::unordered_map<uint32, VkDescriptorSet> mDescriptorSetCache;
++        /// what a descriptor set holds: compared in full, a hash alone may collide
++        struct DescriptorSetKey
++        {
++            std::array<VkDescriptorBufferInfo, 2> ubo;
++            std::array<VkDescriptorImageInfo, OGRE_MAX_TEXTURE_LAYERS> images;
++            uint32 numImages;
++            bool operator==( const DescriptorSetKey& o ) const;
++            bool uses( VkSampler sampler, VkImageView view ) const;
++        };
++        struct DescriptorSetKeyHash
++        {
++            size_t operator()( const DescriptorSetKey& k ) const;
++        };
++        std::unordered_map<DescriptorSetKey, VkDescriptorSet, DescriptorSetKeyHash> mDescriptorSetCache;
+         std::unordered_map<uint32, VkRenderPass> mRenderPassCache;
+         std::unordered_map<uint32, VkPipeline> mPipelineCache;
+ 
+@@ -150,6 +163,7 @@ namespace Ogre
+         std::array<uint32, 3> mStencilParams; ///< compare mask, write mask and reference
+         /// Forget the bound state, so the next draw binds everything
+         void resetBoundState();
++        void forgetDescriptorSetsUsing( VkSampler sampler, VkImageView view );
+         /// Bind the descriptor set and auto param offsets, if they changed since the last draw
+         void bindDescriptorSet(VkCommandBuffer cmdBuffer);
+         /// Record the dynamic pipeline state that changed since the last draw
+@@ -229,6 +243,10 @@ namespace Ogre
+ 
+         VulkanDevice *getVulkanDevice() const { return mDevice; }
+         void _notifyDeviceStalled();
++        /// the sampler or image view is destroyed once the GPU is done with it, and the cached
++        /// descriptor sets referring to it are no longer used
++        void _notifySamplerDestroyed( VkSampler sampler );
++        void _notifyImageViewDestroyed( VkImageView imageView );
+ 
+         void _notifyActiveEncoderEnded();
+         void _notifyActiveComputeEnded( void );
+diff --git a/RenderSystems/Vulkan/include/OgreVulkanTextureGpuManager.h b/RenderSystems/Vulkan/include/OgreVulkanTextureGpuManager.h
+index 1661d8c6f..f7837f211 100644
+--- a/RenderSystems/Vulkan/include/OgreVulkanTextureGpuManager.h
++++ b/RenderSystems/Vulkan/include/OgreVulkanTextureGpuManager.h
+@@ -55,11 +55,11 @@ namespace Ogre
+     class VulkanSampler : public Sampler
+     {
+     public:
+-        VulkanSampler(VkDevice device);
++        VulkanSampler(VulkanDevice* device);
+         ~VulkanSampler();
+         VkSampler bind();
+     private:
+-        VkDevice mDevice;
++        VulkanDevice* mDevice;
+         VkSampler mVkSampler;
+     };
+ 
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp b/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
+index 8ea91c58d..546a07679 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
+@@ -824,6 +824,21 @@ namespace Ogre
+     {
+        mPerFrameData[mCurrentFrameIdx].mBufferGraveyard.push_back({buffer, allocation});
+     }
++    void VulkanQueue::queueForDeletion(VkImage image, VmaAllocation allocation)
++    {
++        if (image)
++            mPerFrameData[mCurrentFrameIdx].mImageGraveyard.push_back({image, allocation});
++    }
++    void VulkanQueue::queueForDeletion(VkImageView imageView)
++    {
++        if (imageView)
++            mPerFrameData[mCurrentFrameIdx].mImageViewGraveyard.push_back(imageView);
++    }
++    void VulkanQueue::queueForDeletion(VkSampler sampler)
++    {
++        if (sampler)
++            mPerFrameData[mCurrentFrameIdx].mSamplerGraveyard.push_back(sampler);
++    }
+     void VulkanQueue::queueForDeletion(const std::shared_ptr<VulkanDescriptorPool>& descriptorPool)
+     {
+         mPerFrameData[mCurrentFrameIdx].mDescriptorPoolGraveyard.push_back(descriptorPool);
+@@ -840,6 +855,16 @@ namespace Ogre
+         }
+         mPerFrameData[frameIdx].mBufferGraveyard.clear();
+         mPerFrameData[frameIdx].mDescriptorPoolGraveyard.clear();
++
++        for (auto iv : mPerFrameData[frameIdx].mImageViewGraveyard)
++            vkDestroyImageView(mDevice, iv, 0);
++        mPerFrameData[frameIdx].mImageViewGraveyard.clear();
++        for (auto im : mPerFrameData[frameIdx].mImageGraveyard)
++            vmaDestroyImage(mOwnerDevice->getAllocator(), im.first, im.second);
++        mPerFrameData[frameIdx].mImageGraveyard.clear();
++        for (auto s : mPerFrameData[frameIdx].mSamplerGraveyard)
++            vkDestroySampler(mDevice, s, 0);
++        mPerFrameData[frameIdx].mSamplerGraveyard.clear();
+     }
+     //-------------------------------------------------------------------------
+     bool VulkanQueue::_isFrameFinished( uint8 frameIdx )
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index 7fd9605ac..fbdab5302 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -898,22 +898,94 @@ namespace Ogre
+         //rootLayout->bind( mDevice, vaoManager, mGlobalTable );
+     }
+ 
+-    VkDescriptorSet VulkanRenderSystem::getDescriptorSet()
++    bool VulkanRenderSystem::DescriptorSetKey::operator==(const DescriptorSetKey& o) const
++    {
++        if (numImages != o.numImages)
++            return false;
++        for (size_t i = 0; i < ubo.size(); i++)
++        {
++            if (ubo[i].buffer != o.ubo[i].buffer || ubo[i].offset != o.ubo[i].offset ||
++                ubo[i].range != o.ubo[i].range)
++                return false;
++        }
++        for (uint32 i = 0; i < numImages; i++)
++        {
++            if (images[i].sampler != o.images[i].sampler || images[i].imageView != o.images[i].imageView ||
++                images[i].imageLayout != o.images[i].imageLayout)
++                return false;
++        }
++        return true;
++    }
++    bool VulkanRenderSystem::DescriptorSetKey::uses(VkSampler sampler, VkImageView view) const
++    {
++        for (uint32 i = 0; i < numImages; i++)
++        {
++            if ((sampler && images[i].sampler == sampler) || (view && images[i].imageView == view))
++                return true;
++        }
++        return false;
++    }
++    size_t VulkanRenderSystem::DescriptorSetKeyHash::operator()(const DescriptorSetKey& k) const
+     {
+-        uint32 hash = HashCombine(0, mUBOInfo);
++        uint32 hash = HashCombine(0, k.numImages);
++        for (const auto& u : k.ubo)
++        {
++            hash = HashCombine(hash, u.buffer);
++            hash = HashCombine(hash, u.offset);
++            hash = HashCombine(hash, u.range);
++        }
++        for (uint32 i = 0; i < k.numImages; i++)
++        {
++            hash = HashCombine(hash, k.images[i].sampler);
++            hash = HashCombine(hash, k.images[i].imageView);
++            hash = HashCombine(hash, k.images[i].imageLayout);
++        }
++        return hash;
++    }
++    void VulkanRenderSystem::forgetDescriptorSetsUsing(VkSampler sampler, VkImageView view)
++    {
++        // the sets stay allocated in the pool until it is replaced, but are never bound again
++        for (auto it = mDescriptorSetCache.begin(); it != mDescriptorSetCache.end();)
++        {
++            if (it->first.uses(sampler, view))
++            {
++                if (it->second == mBoundDescriptorSet)
++                    mBoundDescriptorSet = VK_NULL_HANDLE;
++                it = mDescriptorSetCache.erase(it);
++            }
++            else
++                ++it;
++        }
++    }
++    void VulkanRenderSystem::_notifySamplerDestroyed(VkSampler sampler)
++    {
++        forgetDescriptorSetsUsing(sampler, VK_NULL_HANDLE);
++        mActiveDevice->mGraphicsQueue.queueForDeletion(sampler);
++    }
++    void VulkanRenderSystem::_notifyImageViewDestroyed(VkImageView imageView)
++    {
++        forgetDescriptorSetsUsing(VK_NULL_HANDLE, imageView);
++        mActiveDevice->mGraphicsQueue.queueForDeletion(imageView);
++    }
+ 
+-        int numTextures = 0;
+-        for (; numTextures < VULKAN_MAX_TEXTURE_UNITS; numTextures++)
++    VkDescriptorSet VulkanRenderSystem::getDescriptorSet()
++    {
++        DescriptorSetKey key;
++        key.ubo = mUBOInfo;
++        key.numImages = 0;
++        for (; key.numImages < VULKAN_MAX_TEXTURE_UNITS; key.numImages++)
+         {
+-            if (!mImageInfos[numTextures].imageView)
++            if (!mImageInfos[key.numImages].imageView)
+                 break;
+-            hash = HashCombine(hash, mImageInfos[numTextures]);
++            key.images[key.numImages] = mImageInfos[key.numImages];
+         }
++        const int numTextures = key.numImages;
+ 
+-        VkDescriptorSet retVal = mDescriptorSetCache[hash];
++        auto cached = mDescriptorSetCache.find(key);
++        if (cached != mDescriptorSetCache.end())
++            return cached->second;
+ 
+-        if(retVal != VK_NULL_HANDLE)
+-            return retVal;
++        VkDescriptorSet retVal;
+ 
+         retVal = mDescriptorPool->allocate();
+ 
+@@ -927,7 +999,7 @@ namespace Ogre
+         int bindCount = numTextures + 2;
+         vkUpdateDescriptorSets(mActiveDevice->mDevice, bindCount, mDescriptorWrites.data(), 0, nullptr);
+ 
+-        mDescriptorSetCache[hash] = retVal;
++        mDescriptorSetCache[key] = retVal;
+ 
+         return retVal;
+     }
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index 50fad1e44..d8d13bd7c 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -301,10 +301,11 @@ namespace Ogre
+         VulkanDevice *device = mDevice;
+         device->mGraphicsQueue.notifyTextureDestroyed( this );
+ 
+-        vkDestroyImageView(device->mDevice, mDefaultDisplaySrv, 0);
++        // the image may still be used by recorded or in-flight command buffers
++        device->mRenderSystem->_notifyImageViewDestroyed(mDefaultDisplaySrv);
+         mDefaultDisplaySrv = 0;
+ 
+-        vmaDestroyImage(device->getAllocator(), mFinalTextureName, mAllocation);
++        device->mGraphicsQueue.queueForDeletion(mFinalTextureName, mAllocation);
+ 
+         destroyMsaaSurface();
+ 
+@@ -706,7 +707,7 @@ namespace Ogre
+         if(!mMsaaTextureName)
+             return;
+ 
+-        vmaDestroyImage(mDevice->getAllocator(), mMsaaTextureName, mMsaaAllocation);
++        mDevice->mGraphicsQueue.queueForDeletion(mMsaaTextureName, mMsaaAllocation);
+     }
+ 
+     VulkanRenderTexture::VulkanRenderTexture(const String& name, HardwarePixelBuffer* buffer, uint32 slice,
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpuManager.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpuManager.cpp
+index 8806d9ac5..e64573500 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpuManager.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpuManager.cpp
+@@ -41,14 +41,20 @@ THE SOFTWARE.
+ 
+ namespace Ogre
+ {
+-    VulkanSampler::VulkanSampler(VkDevice device) : mDevice(device), mVkSampler(VK_NULL_HANDLE) {}
+-    VulkanSampler::~VulkanSampler() { vkDestroySampler(mDevice, mVkSampler, nullptr); }
++    VulkanSampler::VulkanSampler(VulkanDevice* device) : mDevice(device), mVkSampler(VK_NULL_HANDLE) {}
++    VulkanSampler::~VulkanSampler()
++    {
++        if (mVkSampler)
++            mDevice->mRenderSystem->_notifySamplerDestroyed(mVkSampler);
++    }
+     VkSampler VulkanSampler::bind()
+     {
+         if(!mDirty)
+             return mVkSampler;
+ 
+-        vkDestroySampler(mDevice, mVkSampler, nullptr);
++        // the old sampler may still be used by recorded or in-flight command buffers
++        if (mVkSampler)
++            mDevice->mRenderSystem->_notifySamplerDestroyed(mVkSampler);
+ 
+         VkSamplerCreateInfo samplerCi = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+         samplerCi.minFilter = VulkanMappings::get(mMinFilter);
+@@ -88,7 +94,7 @@ namespace Ogre
+             samplerCi.compareOp = VulkanMappings::get(cmpFunc);
+         }
+ 
+-        OGRE_VK_CHECK(vkCreateSampler(mDevice, &samplerCi, 0, &mVkSampler));
++        OGRE_VK_CHECK(vkCreateSampler(mDevice->mDevice, &samplerCi, 0, &mVkSampler));
+         mDirty = false;
+         return mVkSampler;
+     }
+@@ -106,7 +112,7 @@ namespace Ogre
+     }
+     SamplerPtr VulkanTextureGpuManager::_createSamplerImpl()
+     {
+-        return std::make_shared<VulkanSampler>(mDevice->mDevice);
++        return std::make_shared<VulkanSampler>(mDevice);
+     }
+     //-----------------------------------------------------------------------------------
+     Resource* VulkanTextureGpuManager::createImpl(const String& name, ResourceHandle handle,
+-- 
+2.47.3
+

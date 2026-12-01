@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [14.5.2, 14.6.2]
+        version: [14.6.4]
         build_type: [Debug, Release]
         profile: [msvc17]
         compiler_version: [192, 194]
@@ -38,6 +38,9 @@ jobs:
         run: |
           conan config install ${{ env.CONFIG_URL }}  --type git -sf conan2.0
           conan config install ${{ env.CONFIG_URL }}  --type git -sf profiles -tf profiles
+          # fewer download retries than conan-configs, so that an unresponsive mirror (savannah for
+          # freetype) fails within minutes and conan moves on to the next URL
+          Add-Content -Path (Join-Path (conan config home) global.conf) -Value '','core.download:retry = 2','core.net.http:max_retries = 2'
           conan create -s:b build_type=${{ matrix.build_type }} -s:h build_type=${{ matrix.build_type }} `
             -s compiler.version=${{ matrix.compiler_version }} `
             -pr:b=${{ matrix.profile }} -pr:h=${{ matrix.profile }} `

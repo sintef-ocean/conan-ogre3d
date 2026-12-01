@@ -1,0 +1,87 @@
+From 0e5a037c4a12ac749e7f75505d5c8df509221edd Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:24:02 +0100
+Subject: [PATCH 13/14] Vulkan: fix transfer synchronisation and buffer usage
+ flags
+
+- _autogenerateMipmaps: the transition of each destination mip to
+  TRANSFER_DST was not ordered before the blit that writes it
+  (SYNC-HAZARD-WRITE-AFTER-WRITE in vkCmdBlitImage).
+- getCopyEncoderV1Buffer: consecutive buffer copies in one copy encoder
+  had no barrier between them (SYNC-HAZARD-READ-AFTER-WRITE in
+  vkCmdCopyBuffer).
+- GPU buffers can be the source of a copy (VUID-vkCmdCopyBuffer-srcBuffer-00118).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Vulkan/src/OgreVulkanHardwareBuffer.cpp          |  3 ++-
+ RenderSystems/Vulkan/src/OgreVulkanQueue.cpp         | 10 ++++++++++
+ RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp    | 12 ++++++------
+ 3 files changed, 18 insertions(+), 7 deletions(-)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanHardwareBuffer.cpp b/RenderSystems/Vulkan/src/OgreVulkanHardwareBuffer.cpp
+index c2a09739c..60e47850f 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanHardwareBuffer.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanHardwareBuffer.cpp
+@@ -82,8 +82,9 @@ namespace Ogre
+         bufferCi.size = mSizeInBytes;
+         bufferCi.usage = mTarget;
+ 
++        // copies may go both ways (e.g. HardwareBuffer::copyData from a vertex buffer)
+         if((mUsage & HBU_CPU_ONLY) == 0)
+-            bufferCi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++            bufferCi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 
+         VmaAllocationCreateInfo allocInfo = {};
+         allocInfo.usage = getVmaUsage(mUsage);
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp b/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
+index 546a07679..483a359b1 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanQueue.cpp
+@@ -652,6 +652,16 @@ namespace Ogre
+ 
+             mEncoderState = EncoderCopyOpen;
+         }
++        else if( mCopyEndReadSrcBufferFlags & VK_ACCESS_TRANSFER_WRITE_BIT )
++        {
++            // a copy in this encoder already wrote; the next one may read or overwrite that
++            // (e.g. a chain of buffer copies)
++            VkMemoryBarrier memBarrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++            memBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++            memBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++            vkCmdPipelineBarrier( mCurrentCmdBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1u, &memBarrier, 0u, 0, 0u, 0 );
++        }
+ 
+         if( !bDownload )
+         {
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+index d8d13bd7c..82d4eaee2 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanTextureGpu.cpp
+@@ -440,16 +440,16 @@ namespace Ogre
+ 
+         for( size_t i = 1u; i <= mNumMipmaps; ++i )
+         {
+-            // Convert the dst mipmap 'i' to TRANSFER_DST_OPTIMAL. Does not have to wait
+-            // on anything because previous barriers (compositor or getCopyEncoder)
+-            // have already waited
++            // Convert the dst mipmap 'i' to TRANSFER_DST_OPTIMAL. The blit below must wait for
++            // this layout transition, and the transition for earlier transfers to that mip
++            // (earlier barriers, compositor or getCopyEncoder, waited for everything else)
+             imageBarrier.subresourceRange.baseMipLevel = static_cast<uint32_t>( i );
+             imageBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+             imageBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+-            imageBarrier.srcAccessMask = 0;
+-            imageBarrier.dstAccessMask = 0;
++            imageBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++            imageBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+             vkCmdPipelineBarrier( device->mGraphicsQueue.mCurrentCmdBuffer,
+-                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, 0u, 0, 0u, 0, 1u, &imageBarrier );
+ 
+             VkImageBlit region;
+-- 
+2.47.3
+

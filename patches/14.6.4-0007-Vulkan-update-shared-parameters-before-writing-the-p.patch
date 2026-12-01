@@ -1,0 +1,35 @@
+From dbbdb0d024854a5936c3789681f095f9bcf429f3 Mon Sep 17 00:00:00 2001
+From: Joakim Haugen <joakim.haugen@sintef.no>
+Date: Sun, 29 Nov 2026 13:10:19 +0100
+Subject: [PATCH 07/14] Vulkan: update shared parameters before writing the
+ program constants
+
+bindGpuProgramParameters never called _updateSharedParams(), so the values
+of a shared_params set reached the shaders as zero. Do it for GPV_GLOBAL,
+like GL3+, GLES2 and D3D11.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+index d6acc6ef9..3551dcf8b 100644
+--- a/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
++++ b/RenderSystems/Vulkan/src/OgreVulkanRenderSystem.cpp
+@@ -1114,6 +1114,12 @@ namespace Ogre
+     {
+         mActiveParameters[gptype] = params;
+ 
++        if (variabilityMask & (uint16)GPV_GLOBAL)
++        {
++            // copy the values of the referenced shared parameter sets, like the other render systems
++            params->_updateSharedParams();
++        }
++
+         int dstUBO = gptype % GPT_PIPELINE_COUNT;
+ 
+         auto sizeBytes = params->getConstantList().size();
+-- 
+2.47.3
+

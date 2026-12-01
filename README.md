@@ -77,6 +77,10 @@ conflicting imgui version in the dependency graph is reported.
 
 ### Wayland (Linux)
 
+With `with_sdl=True`, the recipe sets two `sdl` options. On Linux, `pulse` and `alsa` are
+turned off, since Ogre never initialises SDL's audio. On Windows, `sdl` is made shared, so that
+`OgreBites.dll` and the application use the same SDL. A consumer can still override both.
+
 With `with_wayland=True`, Ogre's EGL window support is built for Wayland instead of X11; one
 build cannot do both. Ogre needs `externalWlDisplay` and `externalWlSurface`, e.g. from SDL's
 Wayland video driver. `wayland` is made shared, so that SDL, Ogre and Mesa's EGL use the same
@@ -111,7 +115,8 @@ the process: SDL and Mesa load it by name and get the copy that is already loade
 | rendersystem_opengl3            | [True, False]     | True    |
 | rendersystem_opengles           | [True, False]     | False   |
 | rendersystem_tiny               | [True, False]     | False   |
-| rendersystem_vulkan             | [True, False]     | False   |
+| rendersystem_vulkan             | [True, False]     | True    |
+| with_moltenvk (Macos, vulkan)   | [True, False]     | True    |
 | plugin_assimp                   | [True, False]     | True    |
 | plugin_bsp                      | [True, False]     | True    |
 | plugin_dotscene                 | [True, False]     | True    |
@@ -162,6 +167,20 @@ You may need to set environment variable `CTEST_PARALLEL_LEVEL=1` when building 
     builds, plugins and rendersystems load and `Test_Ogre` passes, but rendering has not
     been verified. Libraries are built as dylibs, not frameworks. Ogre's app bundles
     (samples, `TestContext`) expect plugins as frameworks inside the bundle and do not run.
+  - Vulkan on Macos (Ogre >= 14.6, untested in this recipe): Ogre's Vulkan render system
+    draws to a `CAMetalLayer` (`VK_EXT_metal_surface`) through a Vulkan driver that runs on
+    Metal. The Khronos loader (`vulkan-loader`) finds the driver at run time through its
+    ICD manifest, so nothing links the driver:
+    - `with_moltenvk=True` (default) adds `moltenvk` as a run requirement. Its run
+      environment sets `VK_DRIVER_FILES` to MoltenVK's manifest, which makes the loader
+      use MoltenVK only. Applications deployed without the conan run environment must ship
+      `libMoltenVK.dylib` and its manifest, or rely on a driver installed on the system.
+    - `with_moltenvk=False` uses a driver installed on the system: KosmicKrisp (LunarG's
+      conformant Vulkan driver on Metal 4, in the Vulkan SDK or Homebrew's Mesa; Apple
+      silicon and macOS 26 or later) or the MoltenVK of the Vulkan SDK (Intel Macs, older
+      macOS). Use it when MoltenVK's `VK_DRIVER_FILES` would hide KosmicKrisp.
+    - `rendersystem_metal` is Ogre's separate Metal render system. It is not needed for
+      Vulkan on Macos; both can be built and chosen at run time.
   - OpenGL ES dependency are system installed for Debian-based linux only
   - Currently, migration to conan v2 causes SWIG to not work: `bindings_*` options are not
     functional yet. A workaround is to install swig on your system and set modify recipe
